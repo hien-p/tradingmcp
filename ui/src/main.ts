@@ -24,6 +24,11 @@ import {
   type Time,
   type UTCTimestamp,
 } from 'lightweight-charts';
+import {
+  ChartDrawingManager,
+  type AgentAnnotationsPayload,
+  type IctStructurePayload,
+} from './drawings';
 
 interface CandleBar {
   time: number;
@@ -94,6 +99,14 @@ interface BacktestMarker {
   pnl_pct?: number;
 }
 
+interface FiveQuestions {
+  what_just_happened: string;
+  whos_in_control: string;
+  what_levels_matter: string;
+  what_could_happen_next: string;
+  where_do_we_stand: string;
+}
+
 interface ChartPayload {
   ok: boolean;
   error?: { message?: string } | string;
@@ -153,6 +166,9 @@ interface ChartPayload {
     markers: BacktestMarker[];
     equity_curve: TimeValue[];
   } | null;
+  ict_structure?: IctStructurePayload | null;
+  five_questions?: FiveQuestions | null;
+  agent_annotations?: AgentAnnotationsPayload | null;
 }
 
 interface WatchQuote {
@@ -183,6 +199,8 @@ const OVERLAY_DEFS = [
   { id: 'bollinger', label: 'BB' },
   { id: 'supertrend', label: 'Supertrend' },
   { id: 'donchian', label: 'Donchian' },
+  { id: 'ict', label: 'ICT' },
+  { id: 'pd_ote', label: 'P/D OTE' },
 ] as const;
 const PANE_DEFS: ReadonlyArray<{ id: SubPaneMode; label: string }> = [
   { id: 'rsi', label: 'RSI 14' },
@@ -197,9 +215,10 @@ const state = {
   interval: '1d',
   period: '6mo',
   source: 'auto',
-  overlays: new Set<string>(['ema20', 'ema50', 'volume']),
+  overlays: new Set<string>(['ema20', 'ema50', 'volume', 'ict']),
   pane: 'rsi' as SubPaneMode,
   strategy: '',
+  showFiveQ: false,
   payload: null as ChartPayload | null,
   quotes: new Map<string, WatchQuote>(),
   theme: 'dark' as 'dark' | 'light',
@@ -214,9 +233,13 @@ const els = {
   quoteMetaBadge: document.getElementById('quote-meta-badge') as HTMLElement,
   quotePrice: document.getElementById('quote-price') as HTMLElement,
   quoteChange: document.getElementById('quote-change') as HTMLElement,
+  fiveQBtn: document.getElementById('five-q-btn') as HTMLButtonElement,
+  fiveQPanel: document.getElementById('five-q-panel') as HTMLElement,
   fitBtn: document.getElementById('fit-btn') as HTMLButtonElement,
   attachBtn: document.getElementById('attach-btn') as HTMLButtonElement,
   askBtn: document.getElementById('ask-btn') as HTMLButtonElement,
+  drawToolbar: document.getElementById('draw-toolbar') as HTMLElement,
+  mainPane: document.getElementById('main-pane') as HTMLElement,
   watchlistStrip: document.getElementById('watchlist-strip') as HTMLElement,
   intervalPills: document.getElementById('interval-pills') as HTMLElement,
   periodPills: document.getElementById('period-pills') as HTMLElement,
@@ -244,6 +267,21 @@ let volumeSeries: ISeriesApi<'Histogram'> | null = null;
 let markersPlugin: ISeriesMarkersPluginApi<Time> | null = null;
 let overlaySeriesList: ISeriesApi<'Line'>[] = [];
 let subSeriesList: ISeriesApi<'Line' | 'Histogram' | 'Area'>[] = [];
+
+const drawingManager = new ChartDrawingManager({
+  paneEl: els.mainPane,
+  toolbarEl: els.drawToolbar,
+  getChart: () => mainChart,
+  getSeries: () => candleSeries,
+  getCandles: () => state.payload?.candles ?? [],
+  getPrecision: () => state.payload?.precision ?? 2,
+  getTheme: () => state.theme,
+});
+
+const paneResizeObserver = new ResizeObserver(() => {
+  drawingManager.resize();
+});
+paneResizeObserver.observe(els.mainPane);
 
 const app = new App({ name: 'TradingMCP Chart', version: '1.1.0' }, {});
 
@@ -350,6 +388,7 @@ function initCharts() {
   }
 
   mainChart.timeScale().subscribeVisibleLogicalRangeChange((range: LogicalRange | null) => {
+    drawingManager.scheduleDraw();
     if (state.isSyncingRange || !range || !subChart) return;
     state.isSyncingRange = true;
     try {
@@ -360,6 +399,7 @@ function initCharts() {
   });
 
   subChart.timeScale().subscribeVisibleLogicalRangeChange((range: LogicalRange | null) => {
+    drawingManager.scheduleDraw();
     if (state.isSyncingRange || !range || !mainChart) return;
     state.isSyncingRange = true;
     try {
@@ -720,9 +760,38 @@ function renderPayload(payload: ChartPayload) {
     updateMainLegend(payload.candles[payload.candles.length - 1]);
   }
 
+  drawingManager.setIctOverlay(
+    payload.ict_structure ?? null,
+    state.overlays.has('ict'),
+    state.overlays.has('pd_ote'),
+  );
+  drawingManager.setAgentAnnotations(payload.agent_annotations ?? null);
+  drawingManager.resize();
+  renderFiveQuestions(payload);
+
   renderControls();
   renderWatchlist();
   void loadCrossSourceCompare(payload.display_symbol || payload.symbol, payload.precision);
+}
+
+function renderFiveQuestions(payload: ChartPayload | null) {
+  const fq = payload?.five_questions;
+  els.fiveQBtn.classList.toggle('active', state.showFiveQ);
+  if (!state.showFiveQ || !fq) {
+    els.fiveQPanel.classList.add('hidden');
+    return;
+  }
+  const rows: Array<[string, string]> = [
+    ['1. What Just Happened?', fq.what_just_happened],
+    ["2. Who's In Control?", fq.whos_in_control],
+    ['3. What Levels Matter?', fq.what_levels_matter],
+    ['4. What Could Happen Next?', fq.what_could_happen_next],
+    ['5. Where Do We Stand?', fq.where_do_we_stand],
+  ];
+  els.fiveQPanel.innerHTML = rows
+    .map(([q, a]) => `<div class="fq-row"><div class="fq-q">${q}</div><div class="fq-a">${a}</div></div>`)
+    .join('');
+  els.fiveQPanel.classList.remove('hidden');
 }
 
 function activeIndicatorString(): string {
@@ -967,6 +1036,12 @@ els.sourceSelect.addEventListener('change', () => {
 els.fitBtn.addEventListener('click', () => {
   mainChart?.timeScale().fitContent();
   subChart?.timeScale().fitContent();
+  drawingManager.scheduleDraw();
+});
+
+els.fiveQBtn.addEventListener('click', () => {
+  state.showFiveQ = !state.showFiveQ;
+  renderFiveQuestions(state.payload);
 });
 
 els.attachBtn.addEventListener('click', async () => {
@@ -977,6 +1052,10 @@ els.attachBtn.addEventListener('click', async () => {
     `Close ${p.meta.price} ${p.currency} (${p.meta.change_pct >= 0 ? '+' : ''}${p.meta.change_pct}%), Low ${p.meta.low_period} to High ${p.meta.high_period}`,
     `Overlays: ${Array.from(state.overlays).join(', ')}`,
   ];
+  const userDrawSummary = drawingManager.summarizeDrawingsForAgent();
+  if (userDrawSummary) {
+    summaryLines.push(`Drawings: ${userDrawSummary}`);
+  }
   if (p.backtest) {
     const s = p.backtest.summary;
     summaryLines.push(
@@ -991,7 +1070,9 @@ els.attachBtn.addEventListener('click', async () => {
 els.askBtn.addEventListener('click', async () => {
   if (!state.payload || !app.getHostCapabilities()?.message) return;
   const p = state.payload;
-  const prompt = `Analyze the ${p.display_symbol} (${p.interval}, ${p.period}) chart currently open at ${p.meta.price} ${p.currency}. Summarize trend structure, key levels, and indicator signals.`;
+  const userDrawSummary = drawingManager.summarizeDrawingsForAgent();
+  const drawClause = userDrawSummary ? ` Also evaluate my chart drawings: ${userDrawSummary}.` : '';
+  const prompt = `Analyze the ${p.display_symbol} (${p.interval}, ${p.period}) chart currently open at ${p.meta.price} ${p.currency}. Summarize trend structure, key levels, and indicator signals.${drawClause}`;
   await app.sendMessage({
     role: 'user',
     content: [{ type: 'text', text: prompt }],

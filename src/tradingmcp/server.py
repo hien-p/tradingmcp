@@ -439,6 +439,7 @@ def _chart_call_result(
     strategy: Optional[str],
     exchange: Optional[str],
     source: str = "auto",
+    annotations: Optional[str] = None,
 ) -> CallToolResult:
     payload = get_chart_data(
         symbol=symbol,
@@ -448,6 +449,7 @@ def _chart_call_result(
         strategy=strategy,
         exchange=exchange,
         source=source,
+        annotations=annotations,
     )
     if not payload.get("ok"):
         err = payload.get("error") or {}
@@ -496,12 +498,13 @@ def trading_chart(
     symbol: str = "BTC-USD",
     period: str = "6mo",
     interval: str = "1d",
-    indicators: str = "ema20,ema50,volume,rsi",
+    indicators: str = "ema20,ema50,volume,rsi,ict",
     strategy: Optional[str] = None,
     exchange: Optional[str] = None,
     source: str = "auto",
+    annotations: Optional[str] = None,
 ) -> CallToolResult:
-    """Open an interactive candlestick chart with indicators, smart-money read, and backtest markers.
+    """Open an interactive candlestick chart with indicators, ICT/SMC structure, drawing tools, and backtests.
 
     Renders natively inside Antigravity (inline in conversation, side pane, or full sidebar).
     All arguments are optional so side-pane and sidebar entrypoints work with zero parameters.
@@ -511,14 +514,20 @@ def trading_chart(
         period: History range: 1d | 5d | 1mo | 3mo | 6mo | 1y | 2y | 5y (default 6mo)
         interval: Bar timeframe: 5m | 15m | 30m | 1h | 4h | 1d | 1wk (default 1d)
         indicators: Comma-separated overlays/oscillators: ema20, ema50, sma200,
-            bollinger, supertrend, donchian, volume, rsi, macd, smart_money
+            bollinger, supertrend, donchian, volume, rsi, macd, smart_money, ict, pd_ote
         strategy: Optional strategy backtest overlay: rsi | bollinger | macd | ema_cross |
             supertrend | donchian | rsi_pullback | keltner_breakout | triple_ema
         exchange: Optional exchange mapping (EGX -> .CA, BIST -> .IS, TADAWUL -> .SR)
         source: Feed routing: auto (Broker/Spot) | broker | hyperliquid | lse | yahoo
+        annotations: Optional JSON string of agent-drawn overlays:
+            {"zones":[{"t1","t2","top","bottom","label","kind"}],
+             "levels":[{"price","label","color","style"}],
+             "positions":[{"side":"LONG"|"SHORT","t1","t2","entry","stop","tp1","tp2","label"}],
+             "callouts":[{"time","price","text","target_time","target_price","color"}],
+             "fib":{"t1","t2","high","low","direction":"BULL"|"BEAR"}}
     """
     try:
-        return _chart_call_result(symbol, period, interval, indicators, strategy, exchange, source)
+        return _chart_call_result(symbol, period, interval, indicators, strategy, exchange, source, annotations)
     except Exception as e:
         err = exception_to_envelope(e, context="trading_chart")
         return CallToolResult(
@@ -541,14 +550,15 @@ def app_chart_data(
     symbol: str = "BTC-USD",
     period: str = "6mo",
     interval: str = "1d",
-    indicators: str = "ema20,ema50,volume,rsi",
+    indicators: str = "ema20,ema50,volume,rsi,ict",
     strategy: Optional[str] = None,
     exchange: Optional[str] = None,
     source: str = "auto",
+    annotations: Optional[str] = None,
 ) -> CallToolResult:
     """App-only chart loader invoked by the interactive chart UI when switching tickers or indicators."""
     try:
-        return _chart_call_result(symbol, period, interval, indicators, strategy, exchange, source)
+        return _chart_call_result(symbol, period, interval, indicators, strategy, exchange, source, annotations)
     except Exception as e:
         err = exception_to_envelope(e, context="app_chart_data")
         return CallToolResult(

@@ -42,6 +42,7 @@ from tradingmcp.core.services.smart_money_service import (
     yahoo_symbol_for,
 )
 from tradingmcp.core.services.cross_source_service import load_lse_dataset
+from tradingmcp.core.services.ict_structure_service import detect_ict_structure, normalize_annotations
 from tradingmcp.core.services.spot_feed_service import (
     align_candles_to_spot,
     back_adjust_futures_rollover,
@@ -74,8 +75,10 @@ VALID_INDICATORS = (
     "rsi",
     "macd",
     "smart_money",
+    "ict",
+    "pd_ote",
 )
-DEFAULT_INDICATORS = ("ema20", "ema50", "volume", "rsi")
+DEFAULT_INDICATORS = ("ema20", "ema50", "volume", "rsi", "ict")
 DEFAULT_WATCHLIST = ["BTC-USD", "XAUUSD", "ETH-USD", "EURUSD=X", "NVDA", "AAPL", "SPY"]
 
 
@@ -456,10 +459,11 @@ def get_chart_data(
     symbol: str = "BTC-USD",
     period: str = "6mo",
     interval: str = "1d",
-    indicators: Union[str, list[str], tuple[str, ...], None] = "ema20,ema50,volume,rsi",
+    indicators: Union[str, list[str], tuple[str, ...], None] = "ema20,ema50,volume,rsi,ict",
     strategy: Optional[str] = None,
     exchange: Optional[str] = None,
     source: str = "auto",
+    annotations: Optional[Union[str, dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Build complete candlestick, indicator, smart-money, and backtest payload."""
     requested_period = (period or "6mo").strip().lower()
@@ -737,6 +741,11 @@ def get_chart_data(
         meta_out["bid"] = round(float(live_spot_quote["bid"]), precision)
         meta_out["ask"] = round(float(live_spot_quote["ask"]), precision)
 
+    full_ict = detect_ict_structure(all_candles, precision=precision, interval=eff_interval)
+    five_questions = full_ict.get("five_questions")
+    ict_payload = full_ict if ("ict" in active_indicators or "pd_ote" in active_indicators) else None
+    agent_annotations = normalize_annotations(annotations)
+
     return {
         "ok": True,
         "symbol": out_symbol,
@@ -757,6 +766,9 @@ def get_chart_data(
         "overlays": overlays,
         "oscillators": oscillators,
         "backtest": backtest_payload,
+        "ict_structure": ict_payload,
+        "five_questions": five_questions,
+        "agent_annotations": agent_annotations,
     }
 
 
@@ -798,6 +810,9 @@ def format_chart_summary(payload: dict[str, Any]) -> str:
             f"Backtest ({bt['strategy']}): Return {bt['total_return_pct']}% vs B&H {bt['buy_and_hold_return_pct']}% | "
             f"Win {bt['win_rate_pct']}% | Sharpe {bt['sharpe_ratio']} | Max DD {bt['max_drawdown_pct']}%"
         )
+    if payload.get("five_questions"):
+        fq = payload["five_questions"]
+        lines.append(f"5Q Structure: {fq['what_just_happened']} | {fq['whos_in_control']} | Levels: {fq['what_levels_matter']}")
     if payload.get("notes"):
         lines.append("Notes: " + " ".join(payload["notes"]))
     return "\n".join(lines)

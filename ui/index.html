@@ -32,6 +32,7 @@
           </div>
 
           <div class="action-group">
+            <button id="five-q-btn" class="btn btn-ghost" type="button" title="Toggle 5-Question Desk Read">5Q</button>
             <button id="fit-btn" class="btn btn-ghost" type="button" title="Fit chart">Fit</button>
             <button id="attach-btn" class="btn btn-ghost hidden" type="button" title="Attach chart context to next message">Attach</button>
             <button id="ask-btn" class="btn btn-ghost hidden" type="button" title="Ask Antigravity to analyze this chart">Analyze</button>
@@ -89,22 +90,27 @@
         <div id="bt-strip" class="bt-strip hidden"></div>
       </header>
 
-      <main class="charts-stage">
-        <section class="pane pane-main">
-          <div id="main-legend" class="chart-legend"></div>
-          <div id="main-chart" class="chart-canvas"></div>
-          <div id="loading-overlay" class="loading-overlay hidden">
-            <span class="spinner"></span>
-            <span id="loading-text">Loading market data...</span>
-          </div>
-          <div id="error-overlay" class="error-overlay hidden"></div>
-        </section>
+      <div class="workspace-body">
+        <aside id="draw-toolbar" class="draw-toolbar" aria-label="Chart drawing tools"></aside>
 
-        <section id="sub-pane" class="pane pane-sub">
-          <div id="sub-legend" class="chart-legend"></div>
-          <div id="sub-chart" class="chart-canvas"></div>
-        </section>
-      </main>
+        <main class="charts-stage">
+          <section id="main-pane" class="pane pane-main">
+            <div id="main-legend" class="chart-legend"></div>
+            <div id="five-q-panel" class="five-q-panel hidden"></div>
+            <div id="main-chart" class="chart-canvas"></div>
+            <div id="loading-overlay" class="loading-overlay hidden">
+              <span class="spinner"></span>
+              <span id="loading-text">Loading market data...</span>
+            </div>
+            <div id="error-overlay" class="error-overlay hidden"></div>
+          </section>
+
+          <section id="sub-pane" class="pane pane-sub">
+            <div id="sub-legend" class="chart-legend"></div>
+            <div id="sub-chart" class="chart-canvas"></div>
+          </section>
+        </main>
+      </div>
     </div>
 
     <script type="module" src="/src/main.ts"></script>
