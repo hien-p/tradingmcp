@@ -305,6 +305,38 @@ _PERIOD_BAR_HOURS: dict[str, int] = {
 }
 
 
+def _infer_mt5_tz_offset(
+    last_bar_ts: int,
+    interval: str,
+    now_ts: Optional[int] = None,
+) -> int:
+    """Infer MT5 broker server timezone offset ONLY when market is actively ticking.
+
+    Prevents closed-market gaps (e.g. Saturday morning when Friday close is 9h old)
+    from being misinterpreted as a -9h timezone offset shifting Friday bars into Saturday.
+    """
+    env_tz = os.environ.get("TRADINGMCP_MT5_TZ_OFFSET_SEC", "").strip()
+    if env_tz:
+        try:
+            return int(env_tz)
+        except ValueError:
+            return 0
+    tf_spec = _MT5_TIMEFRAMES.get(interval)
+    if interval not in {"5m", "15m", "30m", "1h", "4h"} or not tf_spec:
+        return 0
+    tf_mins = tf_spec[1]
+    ref_now = int(time.time()) if now_ts is None else int(now_ts)
+    delta = int(last_bar_ts) - ref_now
+    if delta < -2400:
+        return 0
+    candidate = int(round(delta / 3600.0) * 3600)
+    if candidate == 0 or not (-5 * 3600 <= candidate <= 4 * 3600):
+        return 0
+    if abs(ref_now - (int(last_bar_ts) - candidate)) > max(1800, tf_mins * 60 + 600):
+        return 0
+    return candidate
+
+
 def fetch_optional_mt5_bridge_candles(
     pair_key: str,
     interval: str = "5m",
@@ -355,22 +387,28 @@ def fetch_optional_mt5_bridge_candles(
         },
     }) + "\n"
 
-    try:
-        with socket.create_connection((host, port), timeout=timeout_sec) as sock:
-            sock.settimeout(timeout_sec)
-            sock.sendall(payload.encode("utf-8"))
-            chunks: list[bytes] = []
-            while True:
-                data = sock.recv(65536)
-                if not data:
-                    break
-                chunks.append(data)
-                if b"\n" in data:
-                    break
-        raw_line = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8")
-        resp = json.loads(raw_line)
-    except Exception:
-        return None
+    resp = None
+    for attempt in range(2):
+        try:
+            with socket.create_connection((host, port), timeout=timeout_sec) as sock:
+                sock.settimeout(timeout_sec)
+                sock.sendall(payload.encode("utf-8"))
+                chunks: list[bytes] = []
+                while True:
+                    data = sock.recv(65536)
+                    if not data:
+                        break
+                    chunks.append(data)
+                    if b"\n" in data:
+                        break
+            raw_line = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8")
+            resp = json.loads(raw_line)
+            break
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.15)
+            else:
+                return None
 
     if not isinstance(resp, dict) or not resp.get("ok"):
         return None
@@ -403,18 +441,8 @@ def fetch_optional_mt5_bridge_candles(
     if not ordered:
         return None
 
-    # Normalize broker server local timezone (e.g. UTC+1 / UTC+2 / UTC+3) to true UTC
-    tz_offset = 0
-    env_tz = os.environ.get("TRADINGMCP_MT5_TZ_OFFSET_SEC", "").strip()
-    if env_tz:
-        try:
-            tz_offset = int(env_tz)
-        except ValueError:
-            tz_offset = 0
-    elif interval in {"5m", "15m", "30m", "1h", "4h"}:
-        delta = ordered[-1]["time"] - int(time.time())
-        if 1800 <= abs(delta) <= 14 * 3600:
-            tz_offset = int(round(delta / 3600.0) * 3600)
+    # Normalize broker server local timezone (e.g. UTC+1 / UTC+2 / UTC+3) to true UTC safely
+    tz_offset = _infer_mt5_tz_offset(ordered[-1]["time"], interval)
 
     if precision is not None:
         out_prec = precision

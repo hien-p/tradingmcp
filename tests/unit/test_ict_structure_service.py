@@ -223,6 +223,7 @@ def test_generate_historical_brackets_causal_and_postmortem():
 
     hb = generate_historical_brackets(bars, precision=2, interval="5m", max_brackets=12)
     assert hb is not None
+    assert "friction_model" in hb["summary"]
     assert hb["summary"]["total"] >= 1
     valid_models = {"Unicorn", "Venom (BPR)", "Judas / Turtle Soup", "OTE 0.705"}
     for br in hb["brackets"]:
@@ -231,7 +232,97 @@ def test_generate_historical_brackets_causal_and_postmortem():
         assert br["signal_time"] < br["entry_time"] <= br["exit_time"]
         assert br["outcome"] in {"WIN", "TP1_THEN_SL", "LOSS", "OPEN"}
         assert isinstance(br["post_mortem"], str) and br["post_mortem"]
+        assert "friction_r" in br
         if br["side"] == "LONG":
             assert br["stop"] < br["entry"] < br["tp1"] < br["tp2"]
         else:
             assert br["tp2"] < br["tp1"] < br["entry"] < br["stop"]
+
+
+def test_generate_historical_brackets_filters_phantom_spread_fill_and_gap_sl_and_overlap():
+    base_ts = int(datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc).timestamp())
+    prefix = [
+        {"time": base_ts + idx * 300, "open": 3790.0, "high": 3791.5, "low": 3788.5, "close": 3790.0, "volume": 150.0}
+        for idx in range(16)
+    ]
+    sample = _ict_sample_candles()
+    shifted = [{**b, "time": base_ts + (16 + idx) * 300} for idx, b in enumerate(sample)]
+
+    # 1. Non-overlapping invariant on multi-leg sequence
+    follow_win = [
+        {"time": base_ts + 40 * 300, "open": 3783.0, "high": 3784.0, "low": 3768.0, "close": 3776.0, "volume": 220.0},
+        {"time": base_ts + 41 * 300, "open": 3776.0, "high": 3825.0, "low": 3775.0, "close": 3822.0, "volume": 260.0},
+    ]
+    hb_multi = generate_historical_brackets(
+        prefix + shifted + follow_win,
+        precision=2,
+        interval="5m",
+        spread=0.50,
+        slippage=0.20,
+        commission_rt=0.07,
+    )
+    assert hb_multi is not None and hb_multi["summary"]["total"] >= 1
+    for idx in range(len(hb_multi["brackets"]) - 1):
+        assert hb_multi["brackets"][idx + 1]["signal_time"] > hb_multi["brackets"][idx]["exit_time"]
+
+    # 2. Standalone pure-LONG Unicorn/OTE series: Bid touches entry - 0.05 (phantom with spread=0.50) vs real fill & gap-through SL
+    # Bars 0..24 steady range 3768..3772 -> 25 dips to 3760 (SL + Bear OB candle) -> 26..28 strong up leg breaking 3774 SH
+    pure_long = [
+        {"time": base_ts + k * 300, "open": 3770.0, "high": 3773.0 if k == 20 else 3771.5, "low": 3768.5, "close": 3770.5 if k % 2 == 0 else 3769.5, "volume": 150.0}
+        for k in range(25)
+    ] + [
+        {"time": base_ts + 25 * 300, "open": 3769.0, "high": 3769.5, "low": 3758.0, "close": 3759.0, "volume": 200.0},  # Bear OB + SL
+        {"time": base_ts + 26 * 300, "open": 3759.0, "high": 3773.0, "low": 3759.0, "close": 3772.0, "volume": 240.0},  # Displacement
+        {"time": base_ts + 27 * 300, "open": 3772.0, "high": 3782.0, "low": 3771.0, "close": 3781.0, "volume": 260.0},  # BISI FVG (3769.5..3771) + MSS above 3773
+        {"time": base_ts + 28 * 300, "open": 3781.0, "high": 3784.0, "low": 3779.0, "close": 3782.0, "volume": 180.0},
+    ]
+    win_probe = [
+        {"time": base_ts + 29 * 300, "open": 3782.0, "high": 3783.0, "low": 3760.5, "close": 3776.0, "volume": 220.0},
+        {"time": base_ts + 30 * 300, "open": 3776.0, "high": 3830.0, "low": 3775.0, "close": 3828.0, "volume": 250.0},
+    ]
+    hb_probe = generate_historical_brackets(
+        pure_long + win_probe,
+        precision=2,
+        interval="5m",
+        spread=0.0,
+        slippage=0.0,
+        commission_rt=0.0,
+    )
+    assert hb_probe is not None and hb_probe["summary"]["total"] >= 1
+    long_cands = [b for b in hb_probe["brackets"] if b["side"] == "LONG"]
+    assert len(long_cands) >= 1
+    target_entry = long_cands[0]["entry"]
+
+    # Bid wick reaches target_entry - 0.05: zero-spread fills, real spread=0.50 filters phantom fill!
+    just_short_follow = [
+        {"time": base_ts + 29 * 300, "open": target_entry + 6.0, "high": target_entry + 7.0, "low": round(target_entry - 0.05, 2), "close": target_entry + 5.0, "volume": 200.0},
+        {"time": base_ts + 30 * 300, "open": target_entry + 5.0, "high": target_entry + 60.0, "low": target_entry + 4.0, "close": target_entry + 55.0, "volume": 250.0},
+    ]
+    hb_strict = generate_historical_brackets(
+        pure_long + just_short_follow,
+        precision=2,
+        interval="5m",
+        spread=0.50,
+        slippage=0.20,
+        commission_rt=0.07,
+    )
+    assert hb_strict is not None
+    assert hb_strict["summary"]["friction_model"]["phantom_fills_filtered"] >= 1
+    assert not any(b["side"] == "LONG" and b["outcome"] == "WIN" for b in hb_strict["brackets"])
+
+    # 3. Gap-through SL flash crash produces honest < -1.2R loss and gap_sl=True
+    gap_follow = [
+        {"time": base_ts + 29 * 300, "open": target_entry + 4.0, "high": target_entry + 5.0, "low": round(target_entry - 1.20, 2), "close": target_entry + 1.0, "volume": 220.0},
+        {"time": base_ts + 30 * 300, "open": 3710.0, "high": 3712.0, "low": 3708.0, "close": 3709.0, "volume": 500.0},
+    ]
+    hb_gap = generate_historical_brackets(
+        pure_long + gap_follow,
+        precision=2,
+        interval="5m",
+        spread=0.50,
+        slippage=0.20,
+        commission_rt=0.07,
+    )
+    assert hb_gap is not None and hb_gap["summary"]["losses"] >= 1
+    assert hb_gap["summary"]["friction_model"]["gap_sl_events"] >= 1
+    assert any(b["hold_r"] < -1.2 and b["gap_sl"] for b in hb_gap["brackets"])

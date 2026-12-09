@@ -167,3 +167,16 @@ def test_fetch_optional_mt5_bridge_candles_normalizes_server_timezone(tmp_path, 
         assert abs(res["candles"][-1]["time"] - now_utc) <= 310
     finally:
         srv.close()
+
+
+def test_infer_mt5_tz_offset_live_vs_weekend_closed_market(monkeypatch):
+    monkeypatch.delenv("TRADINGMCP_MT5_TZ_OFFSET_SEC", raising=False)
+    now_utc = 1796870000
+
+    # Live UTC+1 broker server
+    assert spot_feed_service._infer_mt5_tz_offset(now_utc + 3500, "5m", now_ts=now_utc) == 3600
+    # Live UTC+3 broker server
+    assert spot_feed_service._infer_mt5_tz_offset(now_utc + 10700, "15m", now_ts=now_utc) == 10800
+    # Weekend closed market: Friday close 9 hours ago must NEVER shift Friday candles into Saturday
+    assert spot_feed_service._infer_mt5_tz_offset(now_utc - 9 * 3600, "5m", now_ts=now_utc) == 0
+    assert spot_feed_service._infer_mt5_tz_offset(now_utc - 5 * 3600, "15m", now_ts=now_utc) == 0

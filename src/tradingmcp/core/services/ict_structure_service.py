@@ -993,13 +993,29 @@ def _detect_auto_setup_concept(
     }
 
 
+def _default_friction(ref_price: float) -> tuple[float, float, float]:
+    """Return realistic default (spread, slippage, commission_rt) in quote price units."""
+    p = abs(float(ref_price))
+    if 1500.0 <= p <= 6000.0:
+        # Metals (Spot Gold ~3750): ~$0.50 spread, $0.20 slippage, $0.07 commission/rt
+        return 0.50, 0.20, 0.07
+    if 0.3 <= p < 200.0:
+        # FX pairs: ~1.5 pip spread, 0.5 pip slippage, 0.7 pip commission/rt
+        return round(p * 0.00015, 6), round(p * 0.00005, 6), round(p * 0.00007, 6)
+    return round(p * 0.0002, 6), round(p * 0.0001, 6), round(p * 0.0002, 6)
+
+
 def generate_historical_brackets(
     candles: list[dict[str, Any]],
     precision: int = 2,
     interval: str = "5m",
     max_brackets: int = 12,
+    spread: Optional[float] = None,
+    slippage: Optional[float] = None,
+    commission_rt: Optional[float] = None,
+    allow_overlap: bool = False,
 ) -> Optional[dict[str, Any]]:
-    """Causally scan real OHLCV history for exact 4 GTrader Playbook A+ setups with SL-before-TP audit."""
+    """Causally scan real OHLCV history for exact 4 GTrader Playbook A+ setups with Bid/Ask spread, friction, and SL-before-TP audit."""
     if len(candles) < 30:
         return None
 
@@ -1010,6 +1026,16 @@ def generate_historical_brackets(
     raw_swings = _detect_3bar_swings(candles, precision)
     swing_sh = [s for s in raw_swings if s["kind"] == "SH"]
     swing_sl = [s for s in raw_swings if s["kind"] == "SL"]
+
+    def_spread, def_slippage, def_comm = _default_friction(closes[-1])
+    eff_spread = def_spread if spread is None else max(0.0, float(spread))
+    eff_slippage = def_slippage if slippage is None else max(0.0, float(slippage))
+    eff_comm = def_comm if commission_rt is None else max(0.0, float(commission_rt))
+
+    phantom_fills_filtered = 0
+    overlap_skips = 0
+    gap_sl_events = 0
+    same_bar_sl_events = 0
 
     # 1. Precompute causal EST Killzone / Pre-market / PDH / PDL snapshots per bar index
     ny_tz = ZoneInfo("America/New_York")
@@ -1105,6 +1131,7 @@ def generate_historical_brackets(
     causal_fvgs: list[dict[str, Any]] = []
     brackets: list[dict[str, Any]] = []
     next_allowed_idx = 25
+    busy_until_idx = -1
 
     for i in range(2, len(candles) - 2):
         atr = atr_vals[i] if i < len(atr_vals) and atr_vals[i] else max(abs(closes[i]) * 0.001, 1e-4)
@@ -1137,6 +1164,9 @@ def generate_historical_brackets(
                 causal_obs.append({"idx": i - 1, "dir": "SHORT", "top": float(prev_b["high"]), "bot": float(prev_b["open"]), "broken": False})
 
         if i < 25 or i < next_allowed_idx:
+            continue
+        if not allow_overlap and i <= busy_until_idx:
+            overlap_skips += 1
             continue
 
         cur_close = float(cur["close"])
@@ -1369,29 +1399,52 @@ def generate_historical_brackets(
         eff_risk = max(1e-6, abs(entry - stop))
         rr = round(abs(tp2 - entry) / eff_risk, 2)
 
-        # Causal limit fill check over next 18 bars (abort if SL broken before limit fill)
+        # Strict causal Bid/Ask limit fill check over next 18 bars (zero fill-bar close lookahead)
         fill_idx: Optional[int] = None
+        fill_price = entry
         fill_end = min(len(candles) - 1, i + 18)
         for j in range(i + 1, fill_end + 1):
             jb = candles[j]
-            j_low, j_high = float(jb["low"]), float(jb["high"])
+            j_open, j_low, j_high = float(jb["open"]), float(jb["low"]), float(jb["high"])
             if side == "LONG":
+                if j_open <= stop:
+                    break
+                # Buy Limit fills on Ask = Bid + eff_spread
+                if j_open + eff_spread <= entry:
+                    fill_idx = j
+                    fill_price = _r(j_open + eff_spread, precision)
+                    break
+                if j_low + eff_spread <= entry <= j_high + eff_spread:
+                    fill_idx = j
+                    fill_price = entry
+                    break
+                if j_low <= entry <= j_high:
+                    phantom_fills_filtered += 1
                 if j_low <= stop:
                     break
-                if j_low <= entry <= j_high or (float(jb["open"]) <= entry and float(jb["close"]) >= stop):
-                    fill_idx = j
-                    break
             else:
-                if j_high >= stop:
+                if j_open + eff_spread >= stop:
                     break
-                if j_low <= entry <= j_high or (float(jb["open"]) >= entry and float(jb["close"]) <= stop):
+                # Sell Limit fills on Bid; SL triggers on Ask = Bid + eff_spread
+                if j_open >= entry:
                     fill_idx = j
+                    fill_price = _r(j_open, precision)
+                    break
+                if j_low <= entry <= j_high:
+                    fill_idx = j
+                    fill_price = entry
+                    break
+                if j_high + eff_spread >= stop:
                     break
 
         if fill_idx is None:
             continue
 
-        # Conservative SL-before-TP outcome walk from fill_idx + 1
+        eff_risk = max(1e-6, abs(fill_price - stop))
+        rr = round(abs(tp2 - fill_price) / eff_risk, 2)
+        fric_r = (eff_slippage + eff_comm) / eff_risk
+
+        # Conservative same-bar SL-before-TP + gap-through stop slippage outcome walk
         hit_tp1 = False
         tp1_idx: Optional[int] = None
         be_stopped = False
@@ -1399,69 +1452,90 @@ def generate_historical_brackets(
         hold_r = 0.0
         be_r = 0.0
         exit_idx = len(candles) - 1
+        gap_sl_hit = False
 
-        for k in range(fill_idx + 1, len(candles)):
+        for k in range(fill_idx, len(candles)):
             kb = candles[k]
-            k_low, k_high = float(kb["low"]), float(kb["high"])
+            k_open, k_low, k_high = float(kb["open"]), float(kb["low"]), float(kb["high"])
             if side == "LONG":
                 sl_hit = k_low <= stop
-                tp1_hit = k_high >= tp1
-                tp2_hit = k_high >= tp2
-                be_hit = hit_tp1 and tp1_idx is not None and k > tp1_idx and k_low <= entry
+                if k > fill_idx and k_open < stop:
+                    sl_exit = k_open
+                    gap_sl_hit = True
+                else:
+                    sl_exit = stop
+                tp1_hit = k > fill_idx and k_high >= tp1
+                tp2_hit = k > fill_idx and k_high >= tp2
+                be_touch = k > fill_idx and k_low <= fill_price
             else:
-                sl_hit = k_high >= stop
-                tp1_hit = k_low <= tp1
-                tp2_hit = k_low <= tp2
-                be_hit = hit_tp1 and tp1_idx is not None and k > tp1_idx and k_high >= entry
+                sl_hit = (k_high + eff_spread) >= stop
+                if k > fill_idx and (k_open + eff_spread) > stop:
+                    sl_exit = k_open + eff_spread
+                    gap_sl_hit = True
+                else:
+                    sl_exit = stop
+                tp1_hit = k > fill_idx and (k_low + eff_spread) <= tp1
+                tp2_hit = k > fill_idx and (k_low + eff_spread) <= tp2
+                be_touch = k > fill_idx and (k_high + eff_spread) >= fill_price
 
             if sl_hit:
+                loss_r = -abs(fill_price - sl_exit) / eff_risk - fric_r
+                if gap_sl_hit:
+                    gap_sl_events += 1
+                if k == fill_idx:
+                    same_bar_sl_events += 1
                 exit_idx = k
                 if hit_tp1:
                     outcome = "TP1_THEN_SL"
-                    hold_r = -1.0
-                    be_r = 0.5
+                    hold_r = round(loss_r, 2)
+                    be_r = round(0.5 - fric_r, 2)
                 else:
                     outcome = "LOSS"
-                    hold_r = -1.0
-                    be_r = -1.0
+                    hold_r = round(loss_r, 2)
+                    be_r = round(loss_r, 2)
                 break
 
-            if be_hit and not be_stopped:
+            if hit_tp1 and be_touch and not be_stopped:
                 be_stopped = True
 
             if tp1_hit and not hit_tp1:
                 hit_tp1 = True
                 tp1_idx = k
+                if be_touch:
+                    be_stopped = True
 
             if tp2_hit:
                 exit_idx = k
                 outcome = "WIN"
-                hold_r = round(rr, 2)
-                be_r = 0.5 if be_stopped else round(0.5 + 0.5 * rr, 2)
+                hold_r = round(rr - fric_r, 2)
+                be_r = round((0.5 - fric_r) if be_stopped else (0.5 + 0.5 * rr - fric_r), 2)
                 break
 
         unrealized_r = round(
-            ((float(candles[-1]["close"]) - entry) if side == "LONG" else (entry - float(candles[-1]["close"]))) / eff_risk,
+            ((float(candles[-1]["close"]) - fill_price) if side == "LONG" else (fill_price - float(candles[-1]["close"]) - eff_spread)) / eff_risk,
             2,
         )
         if outcome == "OPEN" and hit_tp1:
-            be_r = 0.5
+            be_r = round(0.5 - fric_r, 2)
 
         post_slice = candles[exit_idx + 1:min(len(candles), exit_idx + 13)]
-        if outcome == "LOSS":
-            reversed_to_tp2 = any(
-                (float(b["high"]) >= tp2 if side == "LONG" else float(b["low"]) <= tp2)
-                for b in post_slice
-            )
-            post_mortem = "Stopped then hit TP2 (wider SL)" if reversed_to_tp2 else "Clean invalidation"
-        elif outcome == "TP1_THEN_SL":
-            post_mortem = "TP1 secured (+0.5R BE vs -1R Hold)"
+        if outcome in {"LOSS", "TP1_THEN_SL"}:
+            if gap_sl_hit:
+                post_mortem = f"Gap-through SL ({hold_r:+.2f}R after friction)"
+            elif outcome == "TP1_THEN_SL":
+                post_mortem = f"TP1 secured ({be_r:+.2f}R BE vs {hold_r:+.2f}R Hold)"
+            else:
+                reversed_to_tp2 = any(
+                    (float(b["high"]) >= tp2 if side == "LONG" else (float(b["low"]) + eff_spread) <= tp2)
+                    for b in post_slice
+                )
+                post_mortem = "Stopped then hit TP2 (wider SL)" if reversed_to_tp2 else "Clean invalidation"
         elif outcome == "WIN":
             if post_slice:
                 extra_excursion = (
                     (max(float(b["high"]) for b in post_slice) - tp2) / eff_risk
                     if side == "LONG"
-                    else (tp2 - min(float(b["low"]) for b in post_slice)) / eff_risk
+                    else (tp2 - min(float(b["low"]) + eff_spread for b in post_slice)) / eff_risk
                 )
                 post_mortem = f"Ran +{extra_excursion:.1f}R past TP2" if extra_excursion >= 0.8 else "Clean TP2 hit"
             else:
@@ -1480,11 +1554,13 @@ def generate_historical_brackets(
             "sweep_price": _r(float(chosen["sweep_price"]), precision),
             "swept_label": str(chosen["swept_label"]),
             "formula_proof": str(chosen["formula_proof"]),
-            "entry": entry,
+            "entry": fill_price,
             "stop": stop,
             "tp1": tp1,
             "tp2": tp2,
             "rr": round(rr, 1),
+            "friction_r": round(fric_r, 3),
+            "gap_sl": bool(gap_sl_hit and outcome in {"LOSS", "TP1_THEN_SL"}),
             "outcome": outcome,
             "hold_r": hold_r,
             "be_r": be_r,
@@ -1492,7 +1568,8 @@ def generate_historical_brackets(
             "hit_tp1": hit_tp1,
             "post_mortem": post_mortem,
         })
-        next_allowed_idx = max(i + 8, fill_idx + 3)
+        busy_until_idx = exit_idx
+        next_allowed_idx = max(i + 8, exit_idx + 1) if not allow_overlap else max(i + 8, fill_idx + 3)
 
     closed = [b for b in brackets if b["outcome"] != "OPEN"]
     wins = [b for b in closed if b["outcome"] == "WIN"]
@@ -1534,6 +1611,15 @@ def generate_historical_brackets(
         "profit_factor_hold": round(hold_pos / hold_neg, 2) if hold_neg > 0 else (99.0 if hold_pos > 0 else 0.0),
         "profit_factor_be": round(be_pos / be_neg, 2) if be_neg > 0 else (99.0 if be_pos > 0 else 0.0),
         "by_model": by_model,
+        "friction_model": {
+            "spread": eff_spread,
+            "slippage": eff_slippage,
+            "commission_rt": eff_comm,
+            "phantom_fills_filtered": phantom_fills_filtered,
+            "overlap_skips": overlap_skips,
+            "gap_sl_events": gap_sl_events,
+            "same_bar_sl_events": same_bar_sl_events,
+        },
     }
     return {
         "brackets": brackets[-max_brackets:],
