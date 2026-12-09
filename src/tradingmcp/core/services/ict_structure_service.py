@@ -418,10 +418,10 @@ def _detect_sessions(
     interval: str,
     precision: int,
 ) -> list[dict[str, Any]]:
-    """Detect GTrader ICT Asia (19:00-00:00), London (02:00-05:00), NY AM (08:00-11:00), and NY PM (13:30-15:00) EST Killzones."""
+    """Detect ICT Killzones (EST): Asia (20-00), London (02-05), Forex NY Open (07-10), NY PM (13:30-16:00)."""
     if interval not in {"5m", "15m", "30m", "1h"} or not candles:
         return []
-    ny_tz = ZoneInfo("America/New_York")
+    ny_tz = _NY_TZ
     buckets: dict[tuple[str, str], dict[str, Any]] = {}
     day_order: list[str] = []
 
@@ -433,17 +433,17 @@ def _detect_sessions(
         name = ""
         trade_day = ny_dt.strftime("%Y-%m-%d")
 
-        if hr >= 19:
+        if hr >= 20:
             kind = "ASIA"
             name = "Asia"
             trade_day = (ny_dt + timedelta(days=1)).strftime("%Y-%m-%d")
         elif 120 <= mins < 300:
             kind = "LONDON"
             name = "London"
-        elif 480 <= mins < 660:
+        elif 420 <= mins < 660:
             kind = "NY"
             name = "New York"
-        elif 810 <= mins < 900:
+        elif 810 <= mins < 960:
             kind = "NY_PM"
             name = "NY PM"
 
@@ -509,25 +509,25 @@ def _detect_macros(
     interval: str,
     precision: int,
 ) -> list[dict[str, Any]]:
-    """Detect GTrader-ICT All In One EST Macro time windows on 5m/15m charts."""
+    """Detect exact @TommyFx69 8 ICT Macro windows (EST) on 5m/15m charts."""
     if interval not in {"5m", "15m"} or not candles:
         return []
-    ny_tz = ZoneInfo("America/New_York")
+    ny_tz = _NY_TZ
     bar_minutes = 15 if interval == "15m" else 5
     bar_step = max(60, int(candles[-1]["time"]) - int(candles[-2]["time"])) if len(candles) >= 2 else bar_minutes * 60
     last_time = int(candles[-1]["time"])
 
-    # (macro_id, display_name, kind, start_min_est, end_min_est)
+    # Exact @TommyFx69 EST Macros: London 02:33-03:00, 04:03-04:30; NY AM 08:50-09:10, 09:50-10:10, 10:50-11:10;
+    # NY Lunch + PM 11:50-12:10, 13:10-13:40, 15:15-15:45
     macro_defs = (
-        ("LON_PRE", "London Pre", "LONDON", 150, 180),
-        ("LON_OPEN", "London Open", "LONDON", 210, 225),
-        ("LON_MID", "London Mid", "LONDON", 240, 270),
-        ("NY_PRE", "NY Pre", "NY_AM", 530, 550),
-        ("NY_AM_1", "NY AM 1", "NY_AM", 590, 610),
-        ("NY_AM_2", "NY AM 2", "NY_AM", 650, 670),
-        ("NY_LUNCH", "NY Lunch", "NY_LUNCH", 710, 730),
-        ("NY_PM", "NY PM", "NY_PM", 830, 850),
-        ("NY_CLOSE", "NY Close", "NY_PM", 915, 945),
+        ("LON_1", "London 1 (02:33)", "LONDON", 153, 180),
+        ("LON_2", "London 2 (04:03)", "LONDON", 243, 270),
+        ("NY_AM_1", "NY AM 1 (08:50)", "NY_AM", 530, 550),
+        ("NY_AM_2", "NY AM 2 (09:50)", "NY_AM", 590, 610),
+        ("NY_AM_3", "NY AM 3 (10:50)", "NY_AM", 650, 670),
+        ("NY_LUNCH", "NY Lunch (11:50)", "NY_LUNCH", 710, 730),
+        ("NY_PM_1", "NY PM 1 (13:10)", "NY_PM", 790, 820),
+        ("NY_CLOSE", "NY Close (15:15)", "NY_PM", 915, 945),
     )
 
     buckets: dict[tuple[str, str], dict[str, Any]] = {}
@@ -1003,6 +1003,170 @@ def _detect_auto_setup_concept(
     }
 
 
+def _detect_ndog_nwog(
+    candles: list[dict[str, Any]],
+    atr_vals: list[Optional[float]],
+    precision: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Detect NDOG (17:00 EST daily open gaps) and NWOG (weekend open gaps) with 50% C.E. midpoints."""
+    ndog_list: list[dict[str, Any]] = []
+    nwog_list: list[dict[str, Any]] = []
+    if len(candles) < 2:
+        return ndog_list, nwog_list
+    last_time = int(candles[-1]["time"])
+    for idx in range(1, len(candles)):
+        prev_b, cur_b = candles[idx - 1], candles[idx]
+        t_prev, t_cur = int(prev_b["time"]), int(cur_b["time"])
+        prev_c, cur_o = float(prev_b["close"]), float(cur_b["open"])
+        atr_ref = atr_vals[idx] if idx < len(atr_vals) and atr_vals[idx] else max(abs(cur_o) * 0.001, 1e-4)
+        gap_size = abs(cur_o - prev_c)
+        dt_diff = t_cur - t_prev
+        if dt_diff >= 3600 * 24:
+            if gap_size >= float(atr_ref) * 0.15:
+                top, bot = max(prev_c, cur_o), min(prev_c, cur_o)
+                nwog_list.append({
+                    "kind": "NWOG",
+                    "t1": t_prev,
+                    "t2": last_time,
+                    "top": _r(top, precision),
+                    "bottom": _r(bot, precision),
+                    "ce_50": _r((top + bot) * 0.5, precision),
+                    "gap_usd": _r(gap_size, precision),
+                })
+        elif _ict_trading_day(t_cur) != _ict_trading_day(t_prev):
+            if gap_size >= float(atr_ref) * 0.25:
+                top, bot = max(prev_c, cur_o), min(prev_c, cur_o)
+                ndog_list.append({
+                    "kind": "NDOG",
+                    "t1": t_prev,
+                    "t2": last_time,
+                    "top": _r(top, precision),
+                    "bottom": _r(bot, precision),
+                    "ce_50": _r((top + bot) * 0.5, precision),
+                    "gap_usd": _r(gap_size, precision),
+                })
+    return ndog_list, nwog_list
+
+
+def _compute_cbdr_and_std_projections(
+    candles: list[dict[str, Any]],
+    interval: str,
+    precision: int,
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    """Compute Central Bank Dealing Range (14:00-20:00 EST) and STD projections (-1, -2, -2.5, -4)."""
+    if interval not in {"5m", "15m", "30m", "1h"} or len(candles) < 8:
+        return None, None
+    buckets: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for b in candles:
+        ny_dt = datetime.fromtimestamp(int(b["time"]), tz=timezone.utc).astimezone(_NY_TZ)
+        if 14 <= ny_dt.hour < 20:
+            day_key = ny_dt.strftime("%Y-%m-%d")
+            entry = buckets.get(day_key)
+            if entry is None:
+                order.append(day_key)
+                buckets[day_key] = {
+                    "day": day_key,
+                    "t1": int(b["time"]),
+                    "t2": int(b["time"]),
+                    "high": float(b["high"]),
+                    "low": float(b["low"]),
+                    "bars": 1,
+                }
+            else:
+                entry["t2"] = int(b["time"])
+                entry["high"] = max(entry["high"], float(b["high"]))
+                entry["low"] = min(entry["low"], float(b["low"]))
+                entry["bars"] += 1
+    valid = [buckets[d] for d in order if buckets[d]["bars"] >= 2]
+    if not valid:
+        return None, None
+    latest = valid[-1]
+    hi, lo = float(latest["high"]), float(latest["low"])
+    span = max(1e-6, hi - lo)
+    cbdr = {
+        "day": latest["day"],
+        "t1": latest["t1"],
+        "t2": latest["t2"],
+        "high": _r(hi, precision),
+        "low": _r(lo, precision),
+        "mid": _r((hi + lo) * 0.5, precision),
+        "range_usd": _r(span, precision),
+    }
+    std_projections = {
+        "anchor": "CBDR (14:00-20:00 EST)",
+        "bull_targets": {
+            "-1.0": _r(hi + 1.0 * span, precision),
+            "-2.0": _r(hi + 2.0 * span, precision),
+            "-2.5": _r(hi + 2.5 * span, precision),
+            "-4.0": _r(hi + 4.0 * span, precision),
+        },
+        "bear_targets": {
+            "-1.0": _r(lo - 1.0 * span, precision),
+            "-2.0": _r(lo - 2.0 * span, precision),
+            "-2.5": _r(lo - 2.5 * span, precision),
+            "-4.0": _r(lo - 4.0 * span, precision),
+        },
+    }
+    return cbdr, std_projections
+
+
+def _classify_po3_narrative(
+    candles: list[dict[str, Any]],
+    midnight_open: Optional[dict[str, Any]],
+    pdh: Optional[float],
+    pdl: Optional[float],
+    precision: int,
+) -> Optional[dict[str, Any]]:
+    """Classify Power of Three (PO3 / AMD: OLHC bullish vs OHLC bearish) and PCH/PCL daily bias."""
+    if not candles:
+        return None
+    cur_close = float(candles[-1]["close"])
+    ny_day = datetime.fromtimestamp(int(candles[-1]["time"]), tz=timezone.utc).astimezone(_NY_TZ).strftime("%Y-%m-%d")
+    day_bars = [
+        b for b in candles
+        if datetime.fromtimestamp(int(b["time"]), tz=timezone.utc).astimezone(_NY_TZ).strftime("%Y-%m-%d") == ny_day
+    ]
+    if not day_bars:
+        return None
+    day_hi = max(float(b["high"]) for b in day_bars)
+    day_lo = min(float(b["low"]) for b in day_bars)
+    mo_px = float(midnight_open["price"]) if midnight_open else float(day_bars[0]["open"])
+    swept_below_mo = day_lo < mo_px
+    swept_above_mo = day_hi > mo_px
+
+    if cur_close >= mo_px and swept_below_mo:
+        po3_state = "OLHC_BULLISH_EXPANSION"
+    elif cur_close <= mo_px and swept_above_mo:
+        po3_state = "OHLC_BEARISH_EXPANSION"
+    elif cur_close > mo_px:
+        po3_state = "MANIPULATION_UP_OR_TREND_UP"
+    elif cur_close < mo_px:
+        po3_state = "MANIPULATION_DOWN_OR_TREND_DOWN"
+    else:
+        po3_state = "ACCUMULATION_AT_MIDNIGHT_OPEN"
+
+    daily_bias = "NEUTRAL"
+    if pdh is not None and pdl is not None:
+        if day_hi > pdh and cur_close < pdh:
+            daily_bias = "BEARISH_PDH_SWEEP_FAILURE"
+        elif day_lo < pdl and cur_close > pdl:
+            daily_bias = "BULLISH_PDL_SWEEP_FAILURE"
+        elif cur_close > pdh:
+            daily_bias = "BULLISH_PDH_DISPLACEMENT"
+        elif cur_close < pdl:
+            daily_bias = "BEARISH_PDL_DISPLACEMENT"
+
+    return {
+        "ny_day": ny_day,
+        "midnight_open": _r(mo_px, precision),
+        "day_high": _r(day_hi, precision),
+        "day_low": _r(day_lo, precision),
+        "po3_phase": po3_state,
+        "daily_bias": daily_bias,
+    }
+
+
 def _default_friction(ref_price: float) -> tuple[float, float, float]:
     """Return realistic default (spread, slippage, commission_rt) in quote price units."""
     p = abs(float(ref_price))
@@ -1030,10 +1194,16 @@ def generate_historical_brackets(
     initial_capital: float = 10_000.0,
     include_standalone_ote: bool = True,
     max_sl_usd: Optional[float] = None,
+    max_sl_atr: Optional[float] = None,
     max_trades_per_day: int = 0,
     strict_ict_checklist: bool = False,
+    enable_silver_bullet_09h: bool = False,
+    use_tommy_kz: bool = False,
+    use_po3_bias: bool = False,
+    use_cbdr_std_target: bool = False,
+    require_body_mss: bool = False,
 ) -> Optional[dict[str, Any]]:
-    """Causally scan OHLCV history for 4 GTrader Playbook A+ setups with Bid/Ask spread, friction, Prop Guards, Checklist v2 filters, and SL-before-TP audit."""
+    """Causally scan OHLCV history for ICT Playbook setups with Bid/Ask friction, Prop Guards, and curriculum ablations."""
     if len(candles) < 30:
         return None
 
@@ -1122,6 +1292,27 @@ def generate_historical_brackets(
     done_pm_hi: Optional[float] = None
     done_pm_lo: Optional[float] = None
 
+    h09_day = ""
+    h09_hi, h09_lo = -1.0, 1e12
+    done_h09_hi: Optional[float] = None
+    done_h09_lo: Optional[float] = None
+
+    cbdr_day = ""
+    cbdr_hi, cbdr_lo = -1.0, 1e12
+    done_cbdr_hi: Optional[float] = None
+    done_cbdr_lo: Optional[float] = None
+
+    tommy_macros = (
+        (153, 180),
+        (243, 270),
+        (530, 550),
+        (590, 610),
+        (650, 670),
+        (710, 730),
+        (790, 820),
+        (915, 945),
+    )
+
     for idx_b, b in enumerate(candles):
         dt_utc = datetime.fromtimestamp(int(b["time"]), tz=timezone.utc)
         d_str = _ict_trading_day(int(b["time"]))
@@ -1135,13 +1326,14 @@ def generate_historical_brackets(
 
         ny_dt = dt_utc.astimezone(ny_tz)
         hr, mn = ny_dt.hour, ny_dt.minute
+        mins = hr * 60 + mn
         ny_day = ny_dt.strftime("%Y-%m-%d")
 
         if ny_day != m0_day:
             m0_day = ny_day
             cur_m0_open = float(b["open"])
 
-        if hr >= 19:
+        if hr >= 20:
             t_day = (ny_dt + timedelta(days=1)).strftime("%Y-%m-%d")
             if t_day != asia_day:
                 asia_hi, asia_lo = float(b["high"]), float(b["low"])
@@ -1149,7 +1341,7 @@ def generate_historical_brackets(
             else:
                 asia_hi = max(asia_hi, float(b["high"]))
                 asia_lo = min(asia_lo, float(b["low"]))
-        elif asia_day and ny_day >= asia_day and hr < 19:
+        elif asia_day and ny_day >= asia_day and hr < 20:
             done_asia_hi, done_asia_lo = asia_hi, asia_lo
 
         if 2 <= hr < 5:
@@ -1172,10 +1364,32 @@ def generate_historical_brackets(
         elif pm_day and (ny_day > pm_day or hr > 9 or (hr == 9 and mn >= 30)):
             done_pm_hi, done_pm_lo = pm_hi, pm_lo
 
+        if hr == 9:
+            if ny_day != h09_day:
+                h09_hi, h09_lo = float(b["high"]), float(b["low"])
+                h09_day = ny_day
+            else:
+                h09_hi = max(h09_hi, float(b["high"]))
+                h09_lo = min(h09_lo, float(b["low"]))
+        elif h09_day and (ny_day > h09_day or hr >= 10):
+            done_h09_hi, done_h09_lo = h09_hi, h09_lo
+
+        if 14 <= hr < 20:
+            if ny_day != cbdr_day:
+                cbdr_hi, cbdr_lo = float(b["high"]), float(b["low"])
+                cbdr_day = ny_day
+            else:
+                cbdr_hi = max(cbdr_hi, float(b["high"]))
+                cbdr_lo = min(cbdr_lo, float(b["low"]))
+        elif cbdr_day and (ny_day > cbdr_day or hr >= 20):
+            done_cbdr_hi, done_cbdr_lo = cbdr_hi, cbdr_lo
+
         in_london_kz = 2 <= hr < 6 or (hr == 5 and mn <= 30)
         in_ny_am_kz = (8 <= hr < 12) or (hr == 11 and mn <= 30)
         in_ny_pm_kz = (hr == 13 and mn >= 30) or (14 <= hr < 16)
         in_aplus_kz = ((2 <= hr < 5) or (8 <= hr < 11) or (hr == 13 and mn >= 30) or (14 <= hr < 15)) if intraday else True
+        in_tommy_kz = ((2 <= hr < 5) or (7 <= hr < 12) or any(ms <= mins < me for ms, me in tommy_macros)) if intraday else True
+        in_sb_am = (hr == 10) and h09_day == ny_day and done_h09_hi is not None
         in_venom_win = ((hr == 9 and mn >= 30) or (10 <= hr <= 12)) and pm_day == ny_day and done_pm_hi is not None
         eq_start = max(0, idx_b - 48)
         dealing_eq = (max(highs[eq_start:idx_b + 1]) + min(lows[eq_start:idx_b + 1])) * 0.5
@@ -1189,10 +1403,15 @@ def generate_historical_brackets(
             "lon_lo": done_lon_lo,
             "pm_hi": done_pm_hi if pm_day == ny_day else None,
             "pm_lo": done_pm_lo if pm_day == ny_day else None,
+            "h09_hi": done_h09_hi if h09_day == ny_day else None,
+            "h09_lo": done_h09_lo if h09_day == ny_day else None,
+            "cbdr_hi": done_cbdr_hi,
+            "cbdr_lo": done_cbdr_lo,
             "midnight_open": cur_m0_open,
             "dealing_eq": dealing_eq,
-            "in_kz": (in_london_kz or in_ny_am_kz or in_ny_pm_kz) if intraday else True,
-            "in_aplus_kz": in_aplus_kz,
+            "in_kz": (in_tommy_kz if use_tommy_kz else (in_london_kz or in_ny_am_kz or in_ny_pm_kz)) if intraday else True,
+            "in_aplus_kz": in_tommy_kz if use_tommy_kz else in_aplus_kz,
+            "in_sb_am": in_sb_am if intraday else False,
             "in_venom": in_venom_win if intraday else False,
         })
 
@@ -1260,10 +1479,12 @@ def generate_historical_brackets(
         prior_sl = [s for s in swing_sl if 2 <= (i - s["idx"]) <= 28]
         last_sh = prior_sh[-1] if prior_sh else None
         last_sl = prior_sl[-1] if prior_sl else None
-        bull_mss = last_sh is not None and cur_close > float(last_sh["price"]) and float(candles[i - 1]["close"]) <= float(last_sh["price"])
-        bear_mss = last_sl is not None and cur_close < float(last_sl["price"]) and float(candles[i - 1]["close"]) >= float(last_sl["price"])
+        bull_body_ok = (cur_close > cur_open) if require_body_mss else True
+        bear_body_ok = (cur_close < cur_open) if require_body_mss else True
+        bull_mss = last_sh is not None and bull_body_ok and cur_close > float(last_sh["price"]) and float(candles[i - 1]["close"]) <= float(last_sh["price"])
+        bear_mss = last_sl is not None and bear_body_ok and cur_close < float(last_sl["price"]) and float(candles[i - 1]["close"]) >= float(last_sl["price"])
 
-        # Candidate setup output tuple from one of the 4 strict formulas
+        # Candidate setup output tuple from strict ICT formulas
         chosen: Optional[dict[str, Any]] = None
 
         # --- Formula 1: Unicorn (Breaker Block + contemporaneous FVG overlap after sweep) ---
@@ -1447,6 +1668,40 @@ def generate_historical_brackets(
                             "formula_proof": "MSS leg (>=2.2 ATR) -> Fib 0.705 OTE + FVG/OB (SL @ 1.0)",
                         }
 
+        # --- Formula 5: Silver Bullet AM (10:00-11:00 EST sweep of 09:00 H1 High/Low + causal FVG) ---
+        if chosen is None and enable_silver_bullet_09h and ctx["in_sb_am"] and ctx["h09_hi"] is not None and ctx["h09_lo"] is not None:
+            w_slice = candles[max(0, i - 10):i + 1]
+            bull_match = [f for f in recent_fvgs if f["dir"] == "LONG"]
+            bear_match = [f for f in recent_fvgs if f["dir"] == "SHORT"]
+            if bull_match and cur_close > cur_open:
+                swept_09_lo = [x for x in w_slice if float(x["low"]) <= ctx["h09_lo"] and float(x["close"]) > ctx["h09_lo"]]
+                if swept_09_lo:
+                    sw_b = min(swept_09_lo, key=lambda x: float(x["low"]))
+                    chosen = {
+                        "model": "Silver Bullet AM",
+                        "side": "LONG",
+                        "entry": _r(bull_match[-1]["top"], precision),
+                        "sweep_bar": sw_b,
+                        "sweep_price": ctx["h09_lo"],
+                        "swept_label": "09:00 H1 Low",
+                        "tp_hint": ctx["h09_hi"],
+                        "formula_proof": "10-11 EST Silver Bullet: Swept 09:00 H1 Low + Bull FVG -> 09:00 H1 High",
+                    }
+            if chosen is None and bear_match and cur_close < cur_open:
+                swept_09_hi = [x for x in w_slice if float(x["high"]) >= ctx["h09_hi"] and float(x["close"]) < ctx["h09_hi"]]
+                if swept_09_hi:
+                    sw_b = max(swept_09_hi, key=lambda x: float(x["high"]))
+                    chosen = {
+                        "model": "Silver Bullet AM",
+                        "side": "SHORT",
+                        "entry": _r(bear_match[-1]["bot"], precision),
+                        "sweep_bar": sw_b,
+                        "sweep_price": ctx["h09_hi"],
+                        "swept_label": "09:00 H1 High",
+                        "tp_hint": ctx["h09_lo"],
+                        "formula_proof": "10-11 EST Silver Bullet: Swept 09:00 H1 High + Bear FVG -> 09:00 H1 Low",
+                    }
+
         if chosen is None:
             continue
 
@@ -1512,16 +1767,27 @@ def generate_historical_brackets(
             if not (tp2 < tp1 < entry < stop):
                 continue
 
-        if strict_ict_checklist:
+        if strict_ict_checklist or use_po3_bias:
             m0 = ctx["midnight_open"]
             deq = ctx["dealing_eq"]
-            pd_ok = (entry <= deq or (m0 is not None and entry <= m0)) if side == "LONG" else (entry >= deq or (m0 is not None and entry >= m0))
+            if use_po3_bias and m0 is not None:
+                # PO3 OLHC buys at/below 00:00 Open (manipulation below MO); OHLC sells at/above 00:00 Open
+                pd_ok = entry <= m0 if side == "LONG" else entry >= m0
+            else:
+                pd_ok = (entry <= deq or (m0 is not None and entry <= m0)) if side == "LONG" else (entry >= deq or (m0 is not None and entry >= m0))
             if not pd_ok:
                 checklist_skips += 1
                 continue
 
+        if use_cbdr_std_target and ctx["cbdr_hi"] is not None and ctx["cbdr_lo"] is not None:
+            cbdr_span = max(1e-4, float(ctx["cbdr_hi"]) - float(ctx["cbdr_lo"]))
+            std_t = (float(ctx["cbdr_hi"]) + 2.0 * cbdr_span) if side == "LONG" else (float(ctx["cbdr_lo"]) - 2.0 * cbdr_span)
+            std_rr = ((std_t - entry) if side == "LONG" else (entry - std_t)) / max(1e-6, abs(entry - stop))
+            if 1.8 <= std_rr <= 4.5:
+                tp2 = _r(std_t, precision)
+
         eff_risk = max(1e-6, abs(entry - stop))
-        if max_sl_usd is not None and eff_risk > float(max_sl_usd):
+        if (max_sl_usd is not None and eff_risk > float(max_sl_usd)) or (max_sl_atr is not None and eff_risk > float(max_sl_atr) * atr):
             sl_cap_skips += 1
             continue
         seen_idem_keys.add(idem_key)
@@ -1569,7 +1835,7 @@ def generate_historical_brackets(
             continue
 
         eff_risk = max(1e-6, abs(fill_price - stop))
-        if max_sl_usd is not None and eff_risk > float(max_sl_usd):
+        if (max_sl_usd is not None and eff_risk > float(max_sl_usd)) or (max_sl_atr is not None and eff_risk > float(max_sl_atr) * atr):
             sl_cap_skips += 1
             continue
         fill_day = _ict_trading_day(int(candles[fill_idx]["time"]))
@@ -1828,7 +2094,13 @@ def generate_historical_brackets(
             "strict_ict_checklist": bool(strict_ict_checklist),
             "include_standalone_ote": bool(include_standalone_ote),
             "max_sl_usd": max_sl_usd,
+            "max_sl_atr": max_sl_atr,
             "max_trades_per_day": int(max_trades_per_day),
+            "enable_silver_bullet_09h": bool(enable_silver_bullet_09h),
+            "use_tommy_kz": bool(use_tommy_kz),
+            "use_po3_bias": bool(use_po3_bias),
+            "use_cbdr_std_target": bool(use_cbdr_std_target),
+            "require_body_mss": bool(require_body_mss),
         },
     }
     return {
@@ -1878,6 +2150,11 @@ def detect_ict_structure(
             "mss": [],
             "sessions": [],
             "macros": [],
+            "ndog": [],
+            "nwog": [],
+            "cbdr": None,
+            "std_projections": None,
+            "po3_narrative": None,
             "dealing_range": None,
             "auto_setup": None,
             "historical_brackets": None,
@@ -1908,6 +2185,8 @@ def detect_ict_structure(
     dealing_range = _compute_dealing_range(candles, swings, precision)
     sessions = _detect_sessions(candles, interval, precision)
     macros = _detect_macros(candles, interval, precision)
+    ndog_list, nwog_list = _detect_ndog_nwog(candles, atr_vals, precision)
+    cbdr, std_projections = _compute_cbdr_and_std_projections(candles, interval, precision)
 
     cur_close = float(candles[-1]["close"])
     last_time = int(candles[-1]["time"])
@@ -1975,6 +2254,14 @@ def detect_ict_structure(
     mo = _compute_midnight_open(candles, interval, precision)
     if mo is not None and not _too_close(float(mo["price"]), last_atr * 0.12):
         levels.append({"price": mo["price"], "label": "00:00 Open", "t1": mo["t1"], "t2": last_time, "color": "#64748b", "style": "dashed"})
+    if nwog_list and len(levels) < 8 and not _too_close(float(nwog_list[-1]["ce_50"]), last_atr * 0.6):
+        nw = nwog_list[-1]
+        levels.append({"price": nw["ce_50"], "label": "NWOG 50% C.E.", "t1": nw["t1"], "t2": last_time, "color": "#7c3aed", "style": "dashed"})
+    elif ndog_list and len(levels) < 8 and not _too_close(float(ndog_list[-1]["ce_50"]), last_atr * 0.6):
+        nd = ndog_list[-1]
+        levels.append({"price": nd["ce_50"], "label": "NDOG 50% C.E.", "t1": nd["t1"], "t2": last_time, "color": "#0284c7", "style": "dashed"})
+
+    po3_narrative = _classify_po3_narrative(candles, mo, pdh, pdl, precision)
 
     zones = _prune_overlapping_zones(
         [*fvgs, *bprs, *obs],
@@ -1998,6 +2285,8 @@ def detect_ict_structure(
         candles=candles,
         precision=precision,
         interval=interval,
+        include_standalone_ote=False,
+        max_sl_atr=3.0,
     )
 
     # Build 5-Question Desk Read
@@ -2057,6 +2346,11 @@ def detect_ict_structure(
         "mss": mss_events,
         "sessions": sessions,
         "macros": macros,
+        "ndog": ndog_list[-3:],
+        "nwog": nwog_list[-2:],
+        "cbdr": cbdr,
+        "std_projections": std_projections,
+        "po3_narrative": po3_narrative,
         "dealing_range": dealing_range,
         "auto_setup": auto_setup,
         "historical_brackets": historical_brackets,

@@ -409,3 +409,91 @@ def test_generate_historical_brackets_ict_checklist_v2_filters_and_forensic_note
     pg = hb_strict_kz["summary"]["prop_guard"]
     assert pg["strict_ict_checklist"] is True
     assert "checklist_skips" in pg and "daily_trade_cap_skips" in pg
+
+
+def test_curriculum_gap_primitives_macros_cbdr_std_ndog_po3_and_silver_bullet():
+    # Build 5m bars spanning 2 days across CBDR (14-20 EST), overnight gap (NDOG), Asia, London, and 09:00-11:00 EST
+    # Dec 8 2026 18:00 UTC = 13:00 EST -> run 320 bars (26.6h) through Dec 9 20:40 UTC (15:40 EST)
+    start_ts = int(datetime(2026, 12, 8, 18, 0, tzinfo=timezone.utc).timestamp())
+    bars = []
+    px = 3780.0
+    for idx in range(320):
+        t = start_ts + idx * 300
+        # Inject NDOG at 17:00 EST (22:00 UTC -> idx == 48)
+        o = px + (4.5 if idx == 48 else 0.0)
+        wave = ((idx % 9) - 4) * 0.55
+        c = round(o + wave, 2)
+        h = round(max(o, c) + (1.8 if idx % 7 == 0 else 0.6), 2)
+        l = round(min(o, c) - (1.7 if idx % 8 == 0 else 0.5), 2)
+        bars.append({"time": t, "open": round(o, 2), "high": h, "low": l, "close": c, "volume": 120.0})
+        px = c
+
+    res = detect_ict_structure(bars, precision=2, interval="5m")
+    assert res["cbdr"] is not None
+    assert res["cbdr"]["high"] > res["cbdr"]["low"]
+    assert res["std_projections"] is not None
+    assert "-2.0" in res["std_projections"]["bull_targets"]
+    assert "-2.5" in res["std_projections"]["bear_targets"]
+    assert len(res["ndog"]) >= 1
+    assert res["po3_narrative"] is not None
+    assert res["po3_narrative"]["po3_phase"]
+    assert res["historical_brackets"]["summary"]["prop_guard"]["include_standalone_ote"] is False
+    assert res["historical_brackets"]["summary"]["prop_guard"]["max_sl_atr"] == 3.0
+
+    # Exact @TommyFx69 Macro naming present on Dec 9 NY Close / NY AM / London
+    macro_names = {m["name"] for m in res["macros"]}
+    assert any(
+        n in macro_names
+        for n in ("London 1 (02:33)", "London 2 (04:03)", "NY AM 1 (08:50)", "NY AM 2 (09:50)", "NY AM 3 (10:50)", "NY Lunch (11:50)", "NY PM 1 (13:10)", "NY Close (15:15)")
+    )
+
+    # Dynamic ATR SL cap allow vs tight block
+    hb_wide_atr = generate_historical_brackets(bars, precision=2, interval="5m", include_standalone_ote=False, max_sl_atr=4.0)
+    hb_tiny_atr = generate_historical_brackets(bars, precision=2, interval="5m", include_standalone_ote=False, max_sl_atr=0.05)
+    assert hb_tiny_atr["summary"]["total"] == 0
+    assert hb_wide_atr is not None and hb_tiny_atr["summary"]["prop_guard"]["sl_cap_skips"] >= 0
+
+    # Silver Bullet AM (10:00-11:00 EST sweep of 09:00 H1 High/Low + causal FVG):
+    # Construct Dec 9 2026 07:00 EST (12:00 UTC) -> 12:00 EST (17:00 UTC) synthetic 5m bars
+    sb_start = int(datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc).timestamp())
+    sb_bars = [
+        {"time": sb_start + k * 300, "open": 3800.0, "high": 3801.0, "low": 3799.0, "close": 3800.2, "volume": 150.0}
+        for k in range(24)  # 07:00-08:55 EST
+    ]
+    # 09:00-09:55 EST H1 range 3796.0 .. 3804.0
+    for k in range(24, 36):
+        hi = 3804.0 if k == 28 else 3802.0
+        lo = 3796.0 if k == 31 else 3798.0
+        sb_bars.append({"time": sb_start + k * 300, "open": 3800.0, "high": hi, "low": lo, "close": 3799.5, "volume": 180.0})
+    # 10:00-11:00 EST: sweep 3796.0 (wick 3794.0, close 3797.5), leave Bull FVG, retest & rally to 3806.0
+    sb_follow = [
+        {"time": sb_start + 36 * 300, "open": 3799.0, "high": 3799.2, "low": 3794.0, "close": 3797.5, "volume": 240.0},
+        {"time": sb_start + 37 * 300, "open": 3797.5, "high": 3801.0, "low": 3797.0, "close": 3800.8, "volume": 260.0},
+        {"time": sb_start + 38 * 300, "open": 3800.8, "high": 3804.5, "low": 3800.2, "close": 3804.0, "volume": 280.0},  # BISI FVG (3799.2..3800.2)
+        {"time": sb_start + 39 * 300, "open": 3804.0, "high": 3804.2, "low": 3799.6, "close": 3802.0, "volume": 230.0},  # Fills Ask limit at FVG top
+        {"time": sb_start + 40 * 300, "open": 3802.0, "high": 3820.0, "low": 3801.5, "close": 3818.0, "volume": 300.0},
+    ]
+    hb_sb_on = generate_historical_brackets(
+        sb_bars + sb_follow,
+        precision=2,
+        interval="5m",
+        spread=0.0,
+        slippage=0.0,
+        commission_rt=0.0,
+        include_standalone_ote=False,
+        enable_silver_bullet_09h=True,
+    )
+    hb_sb_off = generate_historical_brackets(
+        sb_bars + sb_follow,
+        precision=2,
+        interval="5m",
+        spread=0.0,
+        slippage=0.0,
+        commission_rt=0.0,
+        include_standalone_ote=False,
+        enable_silver_bullet_09h=False,
+    )
+    assert hb_sb_on is not None and hb_sb_off is not None
+    assert any(b["model"] == "Silver Bullet AM" for b in hb_sb_on["brackets"])
+    assert not any(b["model"] == "Silver Bullet AM" for b in hb_sb_off["brackets"])
+
