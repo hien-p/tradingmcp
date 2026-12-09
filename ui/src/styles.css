@@ -652,9 +652,33 @@ body {
   background: rgba(16, 185, 129, 0.14);
 }
 
+.fq-badge.loss {
+  color: #ef4444;
+  background: rgba(239, 68, 68, 0.14);
+}
+
 .fq-badge.wait {
   color: var(--text-tertiary);
   background: var(--bg-tertiary);
+}
+
+.fq-pb-row {
+  display: grid;
+  grid-template-columns: 54px 1fr;
+  align-items: start;
+  gap: 6px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border-secondary);
+  font-size: 10px;
+}
+
+.fq-pb-row:last-child {
+  border-bottom: 0;
+}
+
+.fq-pb-f {
+  color: var(--text-secondary);
+  font-size: 9.5px;
 }
 
 .fq-cl-lbl {

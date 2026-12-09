@@ -219,7 +219,7 @@ const state = {
   interval: '1d',
   period: '6mo',
   source: 'auto',
-  overlays: new Set<string>(['ema20', 'ema50', 'volume', 'ict', 'auto_setup']),
+  overlays: new Set<string>(['ema20', 'ema50', 'volume', 'ict', 'auto_setup', 'brackets']),
   pane: 'rsi' as SubPaneMode,
   strategy: '',
   showFiveQ: false,
@@ -848,13 +848,33 @@ function renderFiveQuestions(payload: ChartPayload | null) {
           )
           .join('')
       : '';
+  const pbList = (payload?.ict_structure?.historical_brackets?.brackets ?? []).slice(-6).reverse();
+  const pbHtml =
+    pbList.length > 0
+      ? `<div class="fq-subhead"><span>Playbook Brackets (${pbList.length})</span><span class="fq-model">Causal Historical + Live</span></div>` +
+        pbList
+          .map((b) => {
+            const cls = b.outcome === 'WIN' ? 'pass' : b.outcome === 'LOSS' ? 'loss' : 'wait';
+            const rTxt =
+              b.outcome === 'WIN'
+                ? `+${b.hold_r.toFixed(1)}R`
+                : b.outcome === 'LOSS'
+                  ? '-1.0R'
+                  : b.outcome === 'TP1_THEN_SL'
+                    ? '+0.5R BE'
+                    : `${b.unrealized_r >= 0 ? '+' : ''}${b.unrealized_r.toFixed(1)}R`;
+            return `<div class="fq-pb-row"><span class="fq-badge ${cls}">${rTxt}</span><div><strong>${b.model} ${b.side}</strong> @ ${b.entry} (SL ${b.stop} / TP2 ${b.tp2})<div class="fq-pb-f">${b.formula_proof || b.post_mortem}</div></div></div>`;
+          })
+          .join('')
+      : '';
   const header = `<div class="fq-head"><span>5-Question Desk Read</span><button id="fq-close-btn" class="fq-close" type="button" aria-label="Close 5Q">x</button></div>`;
   els.fiveQPanel.innerHTML =
     header +
     rows
       .map(([q, a]) => `<div class="fq-row"><div class="fq-q">${q}</div><div class="fq-a">${a}</div></div>`)
       .join('') +
-    clHtml;
+    clHtml +
+    pbHtml;
   document.getElementById('fq-close-btn')?.addEventListener('click', () => {
     state.showFiveQ = false;
     renderFiveQuestions(state.payload);

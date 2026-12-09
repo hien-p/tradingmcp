@@ -142,6 +142,10 @@ export interface HistoricalBracket {
   signal_time: number;
   entry_time: number;
   exit_time: number;
+  sweep_time?: number | null;
+  sweep_price?: number | null;
+  swept_label?: string;
+  formula_proof?: string;
   entry: number;
   stop: number;
   tp1: number;
@@ -292,7 +296,7 @@ export class ChartDrawingManager {
   private showPdOte = false;
   private showSessions = false;
   private showAutoSetup = true;
-  private showBrackets = false;
+  private showBrackets = true;
 
   private drawings: UserDrawing[] = [];
   private selectedId: string | null = null;
@@ -336,7 +340,7 @@ export class ChartDrawingManager {
     showPdOte: boolean,
     showSessions = false,
     showAutoSetup = true,
-    showBrackets = false,
+    showBrackets = true,
   ) {
     this.ictData = ict;
     this.showIct = showIct;
@@ -898,10 +902,13 @@ export class ChartDrawingManager {
 
     if (this.showAutoSetup && this.ictData?.auto_setup) {
       const setup = this.ictData.auto_setup;
+      const hasHistoricalBrackets = Boolean(
+        this.showBrackets && this.ictData.historical_brackets && this.ictData.historical_brackets.brackets.length > 0,
+      );
       const openCoversLive = Boolean(
         this.showBrackets && this.ictData.historical_brackets?.brackets.some((b) => b.outcome === 'OPEN'),
       );
-      if (!hasCustomPos && !openCoversLive && setup.position) {
+      if (!hasCustomPos && !openCoversLive && !hasHistoricalBrackets && setup.position) {
         this.drawAgentPosition(ctx, maxDrawW, maxY, setup.position);
       }
       if (!hasCustomCallouts && setup.callouts) {
@@ -984,6 +991,42 @@ export class ChartDrawingManager {
       ctx.moveTo(x1, yEntry);
       ctx.lineTo(x1 + rw, yEntry);
       ctx.stroke();
+
+      // Subtle diagonal target line matching TradingView / GTrader position box
+      ctx.strokeStyle = 'rgba(100, 116, 139, 0.35)';
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(x1, yEntry);
+      ctx.lineTo(x1 + rw, clampY(yTp2));
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Optional swept liquidity hairline linking the sweep candle to entry
+      if (b.sweep_time && b.sweep_price != null) {
+        const sx = this.timeToX(b.sweep_time);
+        const sy = this.priceToY(b.sweep_price);
+        if (sx !== null && sy !== null && sy >= 12 && sy <= maxY) {
+          const lx1 = Math.max(0, Math.min(sx, x1));
+          if (x1 - lx1 >= 6) {
+            ctx.strokeStyle = b.side === 'LONG' ? 'rgba(38, 166, 154, 0.55)' : 'rgba(239, 83, 80, 0.55)';
+            ctx.setLineDash([2, 2]);
+            ctx.beginPath();
+            ctx.moveTo(lx1, sy);
+            ctx.lineTo(x1, sy);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            if (b.swept_label && x1 - lx1 >= 40) {
+              ctx.font = '600 9px Inter, system-ui, sans-serif';
+              const sw = ctx.measureText(b.swept_label).width;
+              const sPos = this.reserveLabelRect(Math.max(4, lx1 + 2), sy - 12, sw + 4, 11, 18, maxY, 12);
+              if (sPos) {
+                ctx.fillStyle = b.side === 'LONG' ? '#0d9488' : '#dc2626';
+                ctx.fillText(b.swept_label, sPos.x + 2, sPos.y + 9);
+              }
+            }
+          }
+        }
+      }
 
       let accent = '#3b82f6';
       let badge = `${b.model} OPEN ${b.unrealized_r >= 0 ? '+' : ''}${b.unrealized_r.toFixed(1)}R`;

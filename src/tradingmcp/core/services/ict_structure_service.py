@@ -829,7 +829,7 @@ def generate_historical_brackets(
     interval: str = "5m",
     max_brackets: int = 12,
 ) -> Optional[dict[str, Any]]:
-    """Causally scan real OHLCV history for GTrader ICT setups, simulate fills & conservative SL-before-TP outcomes."""
+    """Causally scan real OHLCV history for exact 4 GTrader Playbook A+ setups with SL-before-TP audit."""
     if len(candles) < 30:
         return None
 
@@ -841,102 +841,367 @@ def generate_historical_brackets(
     swing_sh = [s for s in raw_swings if s["kind"] == "SH"]
     swing_sl = [s for s in raw_swings if s["kind"] == "SL"]
 
+    # 1. Precompute causal EST Killzone / Pre-market / PDH / PDL snapshots per bar index
+    ny_tz = ZoneInfo("America/New_York")
+    intraday = interval in {"5m", "15m", "30m", "1h"}
+    bar_ctx: list[dict[str, Any]] = []
+
+    cur_day = ""
+    cur_hi, cur_lo = -1.0, 1e12
+    prev_pdh: Optional[float] = None
+    prev_pdl: Optional[float] = None
+
+    asia_day = ""
+    asia_hi, asia_lo = -1.0, 1e12
+    done_asia_hi: Optional[float] = None
+    done_asia_lo: Optional[float] = None
+
+    lon_day = ""
+    lon_hi, lon_lo = -1.0, 1e12
+    done_lon_hi: Optional[float] = None
+    done_lon_lo: Optional[float] = None
+
+    pm_day = ""
+    pm_hi, pm_lo = -1.0, 1e12
+    done_pm_hi: Optional[float] = None
+    done_pm_lo: Optional[float] = None
+
+    for b in candles:
+        dt_utc = datetime.fromtimestamp(int(b["time"]), tz=timezone.utc)
+        d_str = dt_utc.strftime("%Y-%m-%d")
+        if cur_day and d_str != cur_day:
+            prev_pdh, prev_pdl = cur_hi, cur_lo
+            cur_hi, cur_lo = float(b["high"]), float(b["low"])
+        else:
+            cur_hi = max(cur_hi, float(b["high"])) if cur_hi >= 0 else float(b["high"])
+            cur_lo = min(cur_lo, float(b["low"])) if cur_lo < 1e11 else float(b["low"])
+        cur_day = d_str
+
+        ny_dt = dt_utc.astimezone(ny_tz)
+        hr, mn = ny_dt.hour, ny_dt.minute
+        ny_day = ny_dt.strftime("%Y-%m-%d")
+
+        if hr >= 19:
+            t_day = (ny_dt + timedelta(days=1)).strftime("%Y-%m-%d")
+            if t_day != asia_day:
+                asia_hi, asia_lo = float(b["high"]), float(b["low"])
+                asia_day = t_day
+            else:
+                asia_hi = max(asia_hi, float(b["high"]))
+                asia_lo = min(asia_lo, float(b["low"]))
+        elif asia_day and ny_day >= asia_day and hr < 19:
+            done_asia_hi, done_asia_lo = asia_hi, asia_lo
+
+        if 2 <= hr < 5:
+            if ny_day != lon_day:
+                lon_hi, lon_lo = float(b["high"]), float(b["low"])
+                lon_day = ny_day
+            else:
+                lon_hi = max(lon_hi, float(b["high"]))
+                lon_lo = min(lon_lo, float(b["low"]))
+        elif lon_day and (ny_day > lon_day or hr >= 5):
+            done_lon_hi, done_lon_lo = lon_hi, lon_lo
+
+        if hr == 8 or (hr == 9 and mn < 30):
+            if ny_day != pm_day:
+                pm_hi, pm_lo = float(b["high"]), float(b["low"])
+                pm_day = ny_day
+            else:
+                pm_hi = max(pm_hi, float(b["high"]))
+                pm_lo = min(pm_lo, float(b["low"]))
+        elif pm_day and (ny_day > pm_day or hr > 9 or (hr == 9 and mn >= 30)):
+            done_pm_hi, done_pm_lo = pm_hi, pm_lo
+
+        in_london_kz = 2 <= hr < 6 or (hr == 5 and mn <= 30)
+        in_ny_am_kz = (8 <= hr < 12) or (hr == 11 and mn <= 30)
+        in_ny_pm_kz = (hr == 13 and mn >= 30) or (14 <= hr < 16)
+        in_venom_win = ((hr == 9 and mn >= 30) or (10 <= hr <= 12)) and pm_day == ny_day and done_pm_hi is not None
+
+        bar_ctx.append({
+            "pdh": prev_pdh,
+            "pdl": prev_pdl,
+            "asia_hi": done_asia_hi,
+            "asia_lo": done_asia_lo,
+            "lon_hi": done_lon_hi,
+            "lon_lo": done_lon_lo,
+            "pm_hi": done_pm_hi if pm_day == ny_day else None,
+            "pm_lo": done_pm_lo if pm_day == ny_day else None,
+            "in_kz": (in_london_kz or in_ny_am_kz or in_ny_pm_kz) if intraday else True,
+            "in_venom": in_venom_win if intraday else False,
+        })
+
+    # Track causal Order Blocks and FVGs incrementally as i advances
+    causal_obs: list[dict[str, Any]] = []
+    causal_fvgs: list[dict[str, Any]] = []
     brackets: list[dict[str, Any]] = []
     next_allowed_idx = 25
 
-    for i in range(25, len(candles) - 2):
-        if i < next_allowed_idx:
-            continue
-        bar = candles[i]
-        cur_close = float(bar["close"])
-        cur_open = float(bar["open"])
-        atr = atr_vals[i] if i < len(atr_vals) and atr_vals[i] else max(abs(cur_close) * 0.001, 1e-4)
-        atr = max(float(atr), abs(cur_close) * 0.0004, 1e-4)
+    for i in range(2, len(candles) - 2):
+        atr = atr_vals[i] if i < len(atr_vals) and atr_vals[i] else max(abs(closes[i]) * 0.001, 1e-4)
+        atr = max(float(atr), abs(closes[i]) * 0.0004, 1e-4)
 
-        # Causal swings known strictly before bar i
+        # Record completed 3-bar FVG ending at bar i
+        c1, cur, nxt = candles[i - 2], candles[i], candles[i + 1]
+        if float(cur["low"]) > float(c1["high"]) + atr * 0.18:
+            causal_fvgs.append({
+                "idx": i,
+                "dir": "LONG",
+                "top": float(cur["low"]),
+                "bot": float(c1["high"]),
+            })
+        elif float(cur["high"]) < float(c1["low"]) - atr * 0.18:
+            causal_fvgs.append({
+                "idx": i,
+                "dir": "SHORT",
+                "top": float(c1["low"]),
+                "bot": float(cur["high"]),
+            })
+
+        # Record Order Block formed at bar i-1 when bar i is displacement
+        prev_b = candles[i - 1]
+        imp_body = abs(float(cur["close"]) - float(cur["open"]))
+        if imp_body >= atr * 0.85:
+            if float(prev_b["close"]) < float(prev_b["open"]) and float(cur["close"]) > float(cur["open"]):
+                causal_obs.append({"idx": i - 1, "dir": "LONG", "top": float(prev_b["open"]), "bot": float(prev_b["low"]), "broken": False})
+            elif float(prev_b["close"]) > float(prev_b["open"]) and float(cur["close"]) < float(cur["open"]):
+                causal_obs.append({"idx": i - 1, "dir": "SHORT", "top": float(prev_b["high"]), "bot": float(prev_b["open"]), "broken": False})
+
+        if i < 25 or i < next_allowed_idx:
+            continue
+
+        cur_close = float(cur["close"])
+        cur_open = float(cur["open"])
+        ctx = bar_ctx[i]
+
+        # Update newly breached Breaker Blocks at bar i
+        newly_broken_bb: list[dict[str, Any]] = []
+        for ob in causal_obs[-18:]:
+            if ob["broken"] or ob["idx"] > i - 2:
+                continue
+            if ob["dir"] == "SHORT" and cur_close > ob["top"]:
+                ob["broken"] = True
+                newly_broken_bb.append({"dir": "LONG", "top": ob["top"], "bot": ob["bot"], "idx": ob["idx"]})
+            elif ob["dir"] == "LONG" and cur_close < ob["bot"]:
+                ob["broken"] = True
+                newly_broken_bb.append({"dir": "SHORT", "top": ob["top"], "bot": ob["bot"], "idx": ob["idx"]})
+
+        recent_fvgs = [f for f in causal_fvgs if f["idx"] >= i - 6]
         prior_sh = [s for s in swing_sh if 2 <= (i - s["idx"]) <= 28]
         prior_sl = [s for s in swing_sl if 2 <= (i - s["idx"]) <= 28]
         last_sh = prior_sh[-1] if prior_sh else None
         last_sl = prior_sl[-1] if prior_sl else None
+        bull_mss = last_sh is not None and cur_close > float(last_sh["price"]) and float(candles[i - 1]["close"]) <= float(last_sh["price"])
+        bear_mss = last_sl is not None and cur_close < float(last_sl["price"]) and float(candles[i - 1]["close"]) >= float(last_sl["price"])
 
-        body = abs(cur_close - cur_open)
-        bull_fvg = i >= 2 and float(bar["low"]) > float(candles[i - 2]["high"]) + atr * 0.25
-        bear_fvg = i >= 2 and float(bar["high"]) < float(candles[i - 2]["low"]) - atr * 0.25
+        # Candidate setup output tuple from one of the 4 strict formulas
+        chosen: Optional[dict[str, Any]] = None
 
-        bull_break = last_sh is not None and cur_close > float(last_sh["price"]) and float(candles[i - 1]["close"]) <= float(last_sh["price"])
-        bear_break = last_sl is not None and cur_close < float(last_sl["price"]) and float(candles[i - 1]["close"]) >= float(last_sl["price"])
+        # --- Formula 1: Unicorn (Breaker Block + contemporaneous FVG overlap after sweep) ---
+        for bb in reversed(newly_broken_bb):
+            for f in reversed(recent_fvgs):
+                if f["dir"] != bb["dir"] or f["idx"] < i - 3:
+                    continue
+                ov_top = min(bb["top"], f["top"])
+                ov_bot = max(bb["bot"], f["bot"])
+                if ov_top > ov_bot:
+                    s_side = bb["dir"]
+                    w_slice = candles[max(0, i - 18):i + 1]
+                    sw_b = min(w_slice, key=lambda x: float(x["low"])) if s_side == "LONG" else max(w_slice, key=lambda x: float(x["high"]))
+                    chosen = {
+                        "model": "Unicorn",
+                        "side": s_side,
+                        "entry": _r((ov_top + ov_bot) / 2.0, precision),
+                        "sweep_bar": sw_b,
+                        "sweep_price": float(sw_b["low"] if s_side == "LONG" else sw_b["high"]),
+                        "swept_label": "SSL Sweep" if s_side == "LONG" else "BSL Sweep",
+                        "tp_hint": None,
+                        "formula_proof": "Sweep -> Displacement MSS + BB/FVG overlap (Unicorn)",
+                    }
+                    break
+            if chosen:
+                break
 
-        side: Optional[str] = None
-        if bull_break and (body >= atr * 0.65 or bull_fvg):
-            side = "LONG"
-        elif bear_break and (body >= atr * 0.65 or bear_fvg):
-            side = "SHORT"
-        elif bull_fvg and cur_close > cur_open and body >= atr * 1.1:
-            side = "LONG"
-        elif bear_fvg and cur_close < cur_open and body >= atr * 1.1:
-            side = "SHORT"
+        # --- Formula 2: Venom (08:00-09:30 EST Pre-Mkt Sweep + BPR + CISD) ---
+        if chosen is None and ctx["in_venom"] and ctx["pm_hi"] is not None and ctx["pm_lo"] is not None:
+            bull_fvgs = [f for f in recent_fvgs if f["dir"] == "LONG"]
+            bear_fvgs = [f for f in recent_fvgs if f["dir"] == "SHORT"]
+            bpr_box: Optional[tuple[float, float]] = None
+            for fb in bull_fvgs:
+                for fs in bear_fvgs:
+                    ov_t, ov_b = min(fb["top"], fs["top"]), max(fb["bot"], fs["bot"])
+                    if ov_t > ov_b:
+                        bpr_box = (ov_t, ov_b)
+            if bpr_box is not None:
+                w_slice = candles[max(0, i - 12):i + 1]
+                swept_pm_hi = [x for x in w_slice if float(x["high"]) >= ctx["pm_hi"]]
+                swept_pm_lo = [x for x in w_slice if float(x["low"]) <= ctx["pm_lo"]]
+                if swept_pm_lo and cur_close > cur_open:
+                    sw_b = min(swept_pm_lo, key=lambda x: float(x["low"]))
+                    chosen = {
+                        "model": "Venom (BPR)",
+                        "side": "LONG",
+                        "entry": _r((bpr_box[0] + bpr_box[1]) / 2.0, precision),
+                        "sweep_bar": sw_b,
+                        "sweep_price": ctx["pm_lo"],
+                        "swept_label": "Pre-Mkt Low",
+                        "tp_hint": ctx["pm_hi"],
+                        "formula_proof": "Swept 08:00-09:30 Pre-Mkt Low -> BPR + CISD -> Pre-Mkt High",
+                    }
+                elif swept_pm_hi and cur_close < cur_open:
+                    sw_b = max(swept_pm_hi, key=lambda x: float(x["high"]))
+                    chosen = {
+                        "model": "Venom (BPR)",
+                        "side": "SHORT",
+                        "entry": _r((bpr_box[0] + bpr_box[1]) / 2.0, precision),
+                        "sweep_bar": sw_b,
+                        "sweep_price": ctx["pm_hi"],
+                        "swept_label": "Pre-Mkt High",
+                        "tp_hint": ctx["pm_lo"],
+                        "formula_proof": "Swept 08:00-09:30 Pre-Mkt High -> BPR + CISD -> Pre-Mkt Low",
+                    }
 
-        if side is None:
+        # --- Formula 3: Judas / Turtle Soup (Killzone Sweep of Asia/London/PDH/PDL + Rejection -> MSS/CISD) ---
+        if chosen is None and ctx["in_kz"] and (bull_mss or bear_mss or recent_fvgs):
+            w_slice = candles[max(0, i - 10):i + 1]
+            # Collect active named ERL references (Asia H/L, London H/L, PDH/PDL)
+            hi_refs = [(lbl, val) for lbl, val in (("Asia High", ctx["asia_hi"]), ("London High", ctx["lon_hi"]), ("PDH", ctx["pdh"])) if val is not None]
+            lo_refs = [(lbl, val) for lbl, val in (("Asia Low", ctx["asia_lo"]), ("London Low", ctx["lon_lo"]), ("PDL", ctx["pdl"])) if val is not None]
+
+            bull_match = [f for f in recent_fvgs if f["dir"] == "LONG"]
+            bear_match = [f for f in recent_fvgs if f["dir"] == "SHORT"]
+
+            if (bull_mss or bull_match) and lo_refs and cur_close > cur_open:
+                for lbl, lvl in lo_refs:
+                    # True Turtle Soup: wicked at/below level and closed strictly back above level
+                    rej = [x for x in w_slice if float(x["low"]) <= lvl and float(x["close"]) > lvl]
+                    if rej:
+                        sw_b = min(rej, key=lambda x: float(x["low"]))
+                        raw_e = bull_match[-1]["top"] if bull_match else (cur_open + cur_close) / 2.0
+                        opp_hi = next((v for _, v in hi_refs if v > cur_close), None)
+                        chosen = {
+                            "model": "Judas / Turtle Soup",
+                            "side": "LONG",
+                            "entry": _r(raw_e, precision),
+                            "sweep_bar": sw_b,
+                            "sweep_price": lvl,
+                            "swept_label": lbl,
+                            "tp_hint": opp_hi,
+                            "formula_proof": f"Killzone sweep of {lbl} + Rejection -> MSS/CISD retest",
+                        }
+                        break
+            if chosen is None and (bear_mss or bear_match) and hi_refs and cur_close < cur_open:
+                for lbl, lvl in hi_refs:
+                    rej = [x for x in w_slice if float(x["high"]) >= lvl and float(x["close"]) < lvl]
+                    if rej:
+                        sw_b = max(rej, key=lambda x: float(x["high"]))
+                        raw_e = bear_match[-1]["bot"] if bear_match else (cur_open + cur_close) / 2.0
+                        opp_lo = next((v for _, v in lo_refs if v < cur_close), None)
+                        chosen = {
+                            "model": "Judas / Turtle Soup",
+                            "side": "SHORT",
+                            "entry": _r(raw_e, precision),
+                            "sweep_bar": sw_b,
+                            "sweep_price": lvl,
+                            "swept_label": lbl,
+                            "tp_hint": opp_lo,
+                            "formula_proof": f"Killzone sweep of {lbl} + Rejection -> MSS/CISD retest",
+                        }
+                        break
+
+        # --- Formula 4: OTE 0.705 (Confirmed MSS leg >= 2.2 ATR + Fib 0.62-0.79 overlapping FVG/OB) ---
+        if chosen is None and (bull_mss or bear_mss):
+            leg_dir = "LONG" if bull_mss else "SHORT"
+            w_slice = candles[max(0, i - 18):i + 1]
+            if leg_dir == "LONG":
+                sw_b = min(w_slice, key=lambda x: float(x["low"]))
+                leg_lo = float(sw_b["low"])
+                leg_hi = float(cur["high"])
+                span = leg_hi - leg_lo
+                if span >= atr * 2.2:
+                    o62, o705, o79 = leg_hi - 0.62 * span, leg_hi - 0.705 * span, leg_hi - 0.79 * span
+                    pda_hit = any(
+                        min(p["top"], o62) >= max(p["bot"], o79)
+                        for p in [*recent_fvgs, *[o for o in causal_obs[-8:] if o["dir"] == "LONG"]]
+                    )
+                    if pda_hit:
+                        chosen = {
+                            "model": "OTE 0.705",
+                            "side": "LONG",
+                            "entry": _r(o705, precision),
+                            "sweep_bar": sw_b,
+                            "sweep_price": leg_lo,
+                            "swept_label": "Fib 1.0 Low",
+                            "tp_hint": round(leg_hi + 0.27 * span, precision),
+                            "formula_proof": "MSS leg (>=2.2 ATR) -> Fib 0.705 OTE + FVG/OB (SL @ 1.0)",
+                        }
+            else:
+                sw_b = max(w_slice, key=lambda x: float(x["high"]))
+                leg_hi = float(sw_b["high"])
+                leg_lo = float(cur["low"])
+                span = leg_hi - leg_lo
+                if span >= atr * 2.2:
+                    o62, o705, o79 = leg_lo + 0.62 * span, leg_lo + 0.705 * span, leg_lo + 0.79 * span
+                    pda_hit = any(
+                        min(p["top"], o79) >= max(p["bot"], o62)
+                        for p in [*recent_fvgs, *[o for o in causal_obs[-8:] if o["dir"] == "SHORT"]]
+                    )
+                    if pda_hit:
+                        chosen = {
+                            "model": "OTE 0.705",
+                            "side": "SHORT",
+                            "entry": _r(o705, precision),
+                            "sweep_bar": sw_b,
+                            "sweep_price": leg_hi,
+                            "swept_label": "Fib 1.0 High",
+                            "tp_hint": round(leg_lo - 0.27 * span, precision),
+                            "formula_proof": "MSS leg (>=2.2 ATR) -> Fib 0.705 OTE + FVG/OB (SL @ 1.0)",
+                        }
+
+        if chosen is None:
             continue
 
-        # Sweep anchor from prior 18 bars
-        w_start = max(0, i - 18)
-        w_slice = candles[w_start:i + 1]
-        if side == "LONG":
-            sweep_bar = min(w_slice, key=lambda b: float(b["low"]))
-        else:
-            sweep_bar = max(w_slice, key=lambda b: float(b["high"]))
+        side = chosen["side"]
+        model = chosen["model"]
+        sweep_bar = chosen["sweep_bar"]
+        entry = float(chosen["entry"])
 
-        # Classify ICT model causally
-        recent_bull_fvg = any(
-            float(candles[k]["low"]) > float(candles[k - 2]["high"]) + atr * 0.25
-            for k in range(max(2, i - 6), i + 1)
-        )
-        recent_bear_fvg = any(
-            float(candles[k]["high"]) < float(candles[k - 2]["low"]) - atr * 0.25
-            for k in range(max(2, i - 6), i + 1)
-        )
-        if recent_bull_fvg and recent_bear_fvg:
-            model = "Venom BPR"
-        elif (bull_break and bull_fvg) or (bear_break and bear_fvg):
-            model = "Unicorn"
-        elif bull_fvg or bear_fvg:
-            model = "OTE 0.705"
-        elif prior_sh and prior_sl:
-            model = "Turtle Soup"
-        else:
-            model = "MSS+CISD"
-
-        # Compute realistic limit entry within impulse retracement (50% impulse / FVG boundary)
         if side == "LONG":
-            raw_entry = float(candles[i - 2]["high"]) if bull_fvg else (cur_open + cur_close) / 2.0
-            entry = _r(min(cur_close - atr * 0.10, max(raw_entry, float(sweep_bar["low"]) + atr * 0.45)), precision)
-            raw_risk = max(entry - (float(sweep_bar["low"]) - atr * 0.25), atr * 0.8)
+            entry = _r(min(cur_close - atr * 0.08, max(entry, float(sweep_bar["low"]) + atr * 0.35)), precision)
+            raw_risk = max(entry - (float(sweep_bar["low"]) - atr * 0.20), atr * 0.8)
             risk = min(raw_risk, atr * 4.0)
             stop = _r(entry - risk, precision)
             tp1 = _r(entry + risk, precision)
-            erl_candidates = [float(b["high"]) for b in candles[max(0, i - 60):i] if 2.0 <= (float(b["high"]) - entry) / risk <= 4.0]
-            tp2 = _r(min(erl_candidates), precision) if erl_candidates else _r(entry + risk * 2.0, precision)
+            tp_cands = [float(b["high"]) for b in candles[max(0, i - 60):i] if 2.0 <= (float(b["high"]) - entry) / risk <= 4.0]
+            if chosen["tp_hint"] and 1.8 <= (float(chosen["tp_hint"]) - entry) / risk <= 4.5:
+                tp2 = _r(float(chosen["tp_hint"]), precision)
+            elif tp_cands:
+                tp2 = _r(min(tp_cands), precision)
+            else:
+                tp2 = _r(entry + risk * 2.0, precision)
             if not (stop < entry < tp1 < tp2):
                 continue
         else:
-            raw_entry = float(candles[i - 2]["low"]) if bear_fvg else (cur_open + cur_close) / 2.0
-            entry = _r(max(cur_close + atr * 0.10, min(raw_entry, float(sweep_bar["high"]) - atr * 0.45)), precision)
-            raw_risk = max((float(sweep_bar["high"]) + atr * 0.25) - entry, atr * 0.8)
+            entry = _r(max(cur_close + atr * 0.08, min(entry, float(sweep_bar["high"]) - atr * 0.35)), precision)
+            raw_risk = max((float(sweep_bar["high"]) + atr * 0.20) - entry, atr * 0.8)
             risk = min(raw_risk, atr * 4.0)
             stop = _r(entry + risk, precision)
             tp1 = _r(entry - risk, precision)
-            erl_candidates = [float(b["low"]) for b in candles[max(0, i - 60):i] if 2.0 <= (entry - float(b["low"])) / risk <= 4.0]
-            tp2 = _r(max(erl_candidates), precision) if erl_candidates else _r(entry - risk * 2.0, precision)
+            tp_cands = [float(b["low"]) for b in candles[max(0, i - 60):i] if 2.0 <= (entry - float(b["low"])) / risk <= 4.0]
+            if chosen["tp_hint"] and 1.8 <= (entry - float(chosen["tp_hint"])) / risk <= 4.5:
+                tp2 = _r(float(chosen["tp_hint"]), precision)
+            elif tp_cands:
+                tp2 = _r(max(tp_cands), precision)
+            else:
+                tp2 = _r(entry - risk * 2.0, precision)
             if not (tp2 < tp1 < entry < stop):
                 continue
 
         eff_risk = max(1e-6, abs(entry - stop))
         rr = round(abs(tp2 - entry) / eff_risk, 2)
 
-        # Wait up to 14 bars for limit entry fill (abort if SL invalidated prior to fill)
+        # Causal limit fill check over next 18 bars (abort if SL broken before limit fill)
         fill_idx: Optional[int] = None
-        fill_end = min(len(candles) - 1, i + 14)
+        fill_end = min(len(candles) - 1, i + 18)
         for j in range(i + 1, fill_end + 1):
             jb = candles[j]
             j_low, j_high = float(jb["low"]), float(jb["high"])
@@ -956,7 +1221,7 @@ def generate_historical_brackets(
         if fill_idx is None:
             continue
 
-        # Simulate outcome causally from fill_idx + 1 onward under strict SL-before-TP rule
+        # Conservative SL-before-TP outcome walk from fill_idx + 1
         hit_tp1 = False
         tp1_idx: Optional[int] = None
         be_stopped = False
@@ -1012,7 +1277,6 @@ def generate_historical_brackets(
         if outcome == "OPEN" and hit_tp1:
             be_r = 0.5
 
-        # Post-mortem autopsy (next 12 bars after exit)
         post_slice = candles[exit_idx + 1:min(len(candles), exit_idx + 13)]
         if outcome == "LOSS":
             reversed_to_tp2 = any(
@@ -1039,9 +1303,13 @@ def generate_historical_brackets(
             "id": len(brackets) + 1,
             "model": model,
             "side": side,
-            "signal_time": int(bar["time"]),
+            "signal_time": int(cur["time"]),
             "entry_time": int(candles[fill_idx]["time"]),
             "exit_time": int(candles[exit_idx]["time"]),
+            "sweep_time": int(sweep_bar["time"]),
+            "sweep_price": _r(float(chosen["sweep_price"]), precision),
+            "swept_label": str(chosen["swept_label"]),
+            "formula_proof": str(chosen["formula_proof"]),
             "entry": entry,
             "stop": stop,
             "tp1": tp1,
@@ -1054,7 +1322,7 @@ def generate_historical_brackets(
             "hit_tp1": hit_tp1,
             "post_mortem": post_mortem,
         })
-        next_allowed_idx = max(i + 12, fill_idx + 4)
+        next_allowed_idx = max(i + 8, fill_idx + 3)
 
     closed = [b for b in brackets if b["outcome"] != "OPEN"]
     wins = [b for b in closed if b["outcome"] == "WIN"]

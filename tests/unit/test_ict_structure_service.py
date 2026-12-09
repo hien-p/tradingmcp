@@ -199,7 +199,10 @@ def test_generate_historical_brackets_causal_and_postmortem():
     hb = generate_historical_brackets(bars, precision=2, interval="5m", max_brackets=12)
     assert hb is not None
     assert hb["summary"]["total"] >= 1
+    valid_models = {"Unicorn", "Venom (BPR)", "Judas / Turtle Soup", "OTE 0.705"}
     for br in hb["brackets"]:
+        assert br["model"] in valid_models
+        assert isinstance(br.get("formula_proof"), str) and br["formula_proof"]
         assert br["signal_time"] < br["entry_time"] <= br["exit_time"]
         assert br["outcome"] in {"WIN", "TP1_THEN_SL", "LOSS", "OPEN"}
         assert isinstance(br["post_mortem"], str) and br["post_mortem"]
