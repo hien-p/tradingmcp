@@ -204,6 +204,7 @@ const OVERLAY_DEFS = [
   { id: 'pd_ote', label: 'P/D OTE' },
   { id: 'sessions', label: 'Killzones' },
   { id: 'auto_setup', label: 'A+ Setup' },
+  { id: 'brackets', label: 'All Brackets' },
 ] as const;
 const PANE_DEFS: ReadonlyArray<{ id: SubPaneMode; label: string }> = [
   { id: 'rsi', label: 'RSI 14' },
@@ -503,6 +504,25 @@ function clearSeriesList(chart: IChartApi | null, list: ISeriesApi<'Line' | 'His
   list.length = 0;
 }
 
+function updateBracketsKpiStrip(payload: ChartPayload | null) {
+  if (!payload) return;
+  if (payload.backtest) return;
+  const hb = payload.ict_structure?.historical_brackets;
+  if (!state.overlays.has('brackets') || !hb || !hb.summary || hb.summary.total === 0) {
+    els.btStrip.classList.add('hidden');
+    return;
+  }
+  const s = hb.summary;
+  const holdCls = s.hold_total_r >= 0 ? 'up' : 'down';
+  const beCls = s.be_after_tp1_total_r >= 0 ? 'up' : 'down';
+  els.btStrip.innerHTML = [
+    `<span class="bt-kpi"><span class="k">Real Brackets</span><span class="v">${s.total} (${s.wins}W / ${s.tp1_then_sl}BE / ${s.losses}L / ${s.open} Open)</span></span>`,
+    `<span class="bt-kpi"><span class="k">Hold TP2</span><span class="v ${holdCls}">${s.hold_total_r >= 0 ? '+' : ''}${s.hold_total_r}R (${s.win_rate_hold_pct}% · PF ${s.profit_factor_hold})</span></span>`,
+    `<span class="bt-kpi"><span class="k">BE @ TP1</span><span class="v ${beCls}">${s.be_after_tp1_total_r >= 0 ? '+' : ''}${s.be_after_tp1_total_r}R (${s.win_rate_be_pct}% · PF ${s.profit_factor_be})</span></span>`,
+  ].join('');
+  els.btStrip.classList.remove('hidden');
+}
+
 function toUtcData(pts: TimeValue[]) {
   return pts.map((pt) => ({ time: pt.time as UTCTimestamp, value: pt.value }));
 }
@@ -699,6 +719,7 @@ function renderPayload(payload: ChartPayload) {
     els.btStrip.classList.remove('hidden');
   } else {
     els.btStrip.classList.add('hidden');
+    updateBracketsKpiStrip(payload);
   }
 
   if (candleSeries && volumeSeries && mainChart) {
@@ -788,6 +809,7 @@ function renderPayload(payload: ChartPayload) {
     state.overlays.has('pd_ote'),
     state.overlays.has('sessions'),
     state.overlays.has('auto_setup'),
+    state.overlays.has('brackets'),
   );
   drawingManager.setAgentAnnotations(payload.agent_annotations ?? null);
   drawingManager.resize();
@@ -1009,7 +1031,7 @@ function renderControls() {
       } else {
         state.overlays.add(ov.id);
       }
-      const clientOnly = new Set(['ict', 'pd_ote', 'sessions', 'auto_setup']);
+      const clientOnly = new Set(['ict', 'pd_ote', 'sessions', 'auto_setup', 'brackets']);
       if (clientOnly.has(ov.id) && state.payload?.ict_structure) {
         drawingManager.setIctOverlay(
           state.payload.ict_structure,
@@ -1017,7 +1039,9 @@ function renderControls() {
           state.overlays.has('pd_ote'),
           state.overlays.has('sessions'),
           state.overlays.has('auto_setup'),
+          state.overlays.has('brackets'),
         );
+        updateBracketsKpiStrip(state.payload);
         renderControls();
         return;
       }

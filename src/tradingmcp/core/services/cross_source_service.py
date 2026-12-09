@@ -260,7 +260,7 @@ def _resolve_lse_data_dir() -> Optional[Path]:
     return default_dir if default_dir.is_dir() else None
 
 
-def _find_lse_csv(raw_symbol: str) -> Optional[Path]:
+def _find_lse_csv(raw_symbol: str, interval: Optional[str] = None) -> Optional[Path]:
     data_dir = _resolve_lse_data_dir()
     if data_dir is None:
         return None
@@ -270,6 +270,9 @@ def _find_lse_csv(raw_symbol: str) -> Optional[Path]:
     pair_key = _canonical_pair_key(bare)
 
     candidates: list[str] = []
+    if pair_key == "XAUUSD" and interval == "5m":
+        for fast_m1 in ("XAUUSD_M1_WEEKLY.csv", "OANDA_XAUUSD_M1_TO_TODAY.csv", "XAU_USD_1M.csv"):
+            candidates.append(fast_m1)
     for key in (upper, bare, pair_key):
         for fname in _LSE_SYMBOL_CANDIDATES.get(key, []):
             if fname not in candidates:
@@ -286,7 +289,8 @@ def _find_lse_csv(raw_symbol: str) -> Optional[Path]:
 
 
 def _parse_lse_csv_rows(fp: Path, max_tail_bars: int = 8000) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
+    from collections import deque
+    rows: deque[dict[str, Any]] = deque(maxlen=max_tail_bars if max_tail_bars else None)
     with open(fp, "r", encoding="utf-8", errors="replace", newline="") as fh:
         reader = csv.reader(fh)
         header = next(reader, None)
@@ -308,9 +312,7 @@ def _parse_lse_csv_rows(fp: Path, max_tail_bars: int = 8000) -> list[dict[str, A
             if ts <= 0 or o <= 0 or h <= 0 or l <= 0 or c <= 0:
                 continue
             rows.append({"time": ts, "open": o, "high": h, "low": l, "close": c, "volume": v})
-    if max_tail_bars and len(rows) > max_tail_bars:
-        rows = rows[-max_tail_bars:]
-    return rows
+    return list(rows)
 
 
 def _resample_bars(bars: list[dict[str, Any]], bucket_sec: int, precision: int) -> list[dict[str, Any]]:
@@ -353,7 +355,7 @@ def _resample_bars(bars: list[dict[str, Any]], bucket_sec: int, precision: int) 
 
 def load_lse_dataset(symbol: str, interval: str = "15m", period: str = "1mo") -> Optional[dict[str, Any]]:
     """Load and resample historical candles from a local LSE Terminal CSV dataset."""
-    fp = _find_lse_csv(symbol)
+    fp = _find_lse_csv(symbol, interval=interval)
     if fp is None:
         return None
     raw = _parse_lse_csv_rows(fp)

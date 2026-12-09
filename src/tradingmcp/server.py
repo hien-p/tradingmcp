@@ -53,6 +53,7 @@ from tradingmcp.core.services.chart_service import (
     get_watchlist_quotes,
 )
 from tradingmcp.core.services.cross_source_service import audit_cross_source_prices
+from tradingmcp.core.services.apify_service import get_apify_account_status, run_apify_actor
 from tradingmcp.core.services.openbb_service import get_openbb_macro_fundamentals
 from tradingmcp.core.services.capitol_trades_service import get_congress_trades
 from tradingmcp.core.utils.validators import (
@@ -514,7 +515,7 @@ def trading_chart(
         period: History range: 1d | 5d | 1mo | 3mo | 6mo | 1y | 2y | 5y (default 6mo)
         interval: Bar timeframe: 5m | 15m | 30m | 1h | 4h | 1d | 1wk (default 1d)
         indicators: Comma-separated overlays/oscillators: ema20, ema50, sma200,
-            bollinger, supertrend, donchian, volume, rsi, macd, smart_money, ict, pd_ote, sessions, auto_setup
+            bollinger, supertrend, donchian, volume, rsi, macd, smart_money, ict, pd_ote, sessions, auto_setup, brackets
         strategy: Optional strategy backtest overlay: rsi | bollinger | macd | ema_cross |
             supertrend | donchian | rsi_pullback | keltner_breakout | triple_ema
         exchange: Optional exchange mapping (EGX -> .CA, BIST -> .IS, TADAWUL -> .SR)
@@ -723,6 +724,83 @@ def congress_trades(
         )
     except Exception as e:
         return exception_to_envelope(e, context="congress_trades")
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Historical & Live ICT Brackets Audit",
+        readOnlyHint=True,
+        destructiveHint=False,
+        openWorldHint=True,
+    )
+)
+def ict_brackets_audit(
+    symbol: str = "XAUUSD",
+    period: str = "5d",
+    interval: str = "5m",
+    source: str = "auto",
+) -> dict:
+    """Scan real OHLCV history for all GTrader ICT A+ bracket setups (Entry/SL/TP1/TP2) and compute expectancy.
+
+    Walks forward causally across MT5 Live OHLCV, LSE Terminal OANDA Spot CSV, Hyperliquid, or Yahoo,
+    verifies limit fills and SL-before-TP conservative intrabar hits, compares Hold-to-TP2 vs BE-after-TP1,
+    and attaches post-mortem autopsies per setup.
+    """
+    try:
+        payload = get_chart_data(
+            symbol=symbol,
+            period=period,
+            interval=interval,
+            indicators="ict,brackets",
+            source=source,
+        )
+        if not payload.get("ok"):
+            return payload
+        ict = payload.get("ict_structure") or {}
+        hb = ict.get("historical_brackets") or {"brackets": [], "all_count": 0, "summary": {}}
+        return {
+            "ok": True,
+            "symbol": payload.get("display_symbol"),
+            "data_source": payload.get("data_source"),
+            "interval": payload.get("interval"),
+            "period": payload.get("period"),
+            "bars": len(payload.get("candles") or []),
+            "as_of_utc": (payload.get("meta") or {}).get("as_of_utc"),
+            "notes": payload.get("notes") or [],
+            "summary": hb.get("summary") or {},
+            "brackets": hb.get("brackets") or [],
+        }
+    except Exception as e:
+        return exception_to_envelope(e, context="ict_brackets_audit")
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Apify Market Intelligence",
+        readOnlyHint=True,
+        destructiveHint=False,
+        openWorldHint=True,
+    )
+)
+def apify_market_intel(
+    action: str = "status",
+    actor_id: Optional[str] = None,
+    run_input: Optional[dict] = None,
+    max_items: int = 15,
+) -> dict:
+    """Check Apify account status/credits (action='status') or run an Apify Actor with strict caps (action='run').
+
+    Requires APIFY_TOKEN in environment. Capped at max_items <= 25 and timeout <= 45s.
+    """
+    try:
+        act = (action or "status").strip().lower()
+        if act == "status":
+            return get_apify_account_status()
+        if act == "run":
+            return run_apify_actor(actor_id=actor_id or "", run_input=run_input, max_items=max_items)
+        return {"ok": False, "error": f"Unknown action {action!r}. Use 'status' or 'run'."}
+    except Exception as e:
+        return exception_to_envelope(e, context="apify_market_intel")
 
 
 # ── Health endpoint (streamable-http transport) ───────────────────────────────

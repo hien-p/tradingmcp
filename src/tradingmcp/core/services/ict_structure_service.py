@@ -823,6 +823,287 @@ def _detect_auto_setup_concept(
     }
 
 
+def generate_historical_brackets(
+    candles: list[dict[str, Any]],
+    precision: int = 2,
+    interval: str = "5m",
+    max_brackets: int = 12,
+) -> Optional[dict[str, Any]]:
+    """Causally scan real OHLCV history for GTrader ICT setups, simulate fills & conservative SL-before-TP outcomes."""
+    if len(candles) < 30:
+        return None
+
+    closes = [float(b["close"]) for b in candles]
+    highs = [float(b["high"]) for b in candles]
+    lows = [float(b["low"]) for b in candles]
+    atr_vals = calc_atr(highs, lows, closes, 14)
+    raw_swings = _detect_3bar_swings(candles, precision)
+    swing_sh = [s for s in raw_swings if s["kind"] == "SH"]
+    swing_sl = [s for s in raw_swings if s["kind"] == "SL"]
+
+    brackets: list[dict[str, Any]] = []
+    next_allowed_idx = 25
+
+    for i in range(25, len(candles) - 2):
+        if i < next_allowed_idx:
+            continue
+        bar = candles[i]
+        cur_close = float(bar["close"])
+        cur_open = float(bar["open"])
+        atr = atr_vals[i] if i < len(atr_vals) and atr_vals[i] else max(abs(cur_close) * 0.001, 1e-4)
+        atr = max(float(atr), abs(cur_close) * 0.0004, 1e-4)
+
+        # Causal swings known strictly before bar i
+        prior_sh = [s for s in swing_sh if 2 <= (i - s["idx"]) <= 28]
+        prior_sl = [s for s in swing_sl if 2 <= (i - s["idx"]) <= 28]
+        last_sh = prior_sh[-1] if prior_sh else None
+        last_sl = prior_sl[-1] if prior_sl else None
+
+        body = abs(cur_close - cur_open)
+        bull_fvg = i >= 2 and float(bar["low"]) > float(candles[i - 2]["high"]) + atr * 0.25
+        bear_fvg = i >= 2 and float(bar["high"]) < float(candles[i - 2]["low"]) - atr * 0.25
+
+        bull_break = last_sh is not None and cur_close > float(last_sh["price"]) and float(candles[i - 1]["close"]) <= float(last_sh["price"])
+        bear_break = last_sl is not None and cur_close < float(last_sl["price"]) and float(candles[i - 1]["close"]) >= float(last_sl["price"])
+
+        side: Optional[str] = None
+        if bull_break and (body >= atr * 0.65 or bull_fvg):
+            side = "LONG"
+        elif bear_break and (body >= atr * 0.65 or bear_fvg):
+            side = "SHORT"
+        elif bull_fvg and cur_close > cur_open and body >= atr * 1.1:
+            side = "LONG"
+        elif bear_fvg and cur_close < cur_open and body >= atr * 1.1:
+            side = "SHORT"
+
+        if side is None:
+            continue
+
+        # Sweep anchor from prior 18 bars
+        w_start = max(0, i - 18)
+        w_slice = candles[w_start:i + 1]
+        if side == "LONG":
+            sweep_bar = min(w_slice, key=lambda b: float(b["low"]))
+        else:
+            sweep_bar = max(w_slice, key=lambda b: float(b["high"]))
+
+        # Classify ICT model causally
+        recent_bull_fvg = any(
+            float(candles[k]["low"]) > float(candles[k - 2]["high"]) + atr * 0.25
+            for k in range(max(2, i - 6), i + 1)
+        )
+        recent_bear_fvg = any(
+            float(candles[k]["high"]) < float(candles[k - 2]["low"]) - atr * 0.25
+            for k in range(max(2, i - 6), i + 1)
+        )
+        if recent_bull_fvg and recent_bear_fvg:
+            model = "Venom BPR"
+        elif (bull_break and bull_fvg) or (bear_break and bear_fvg):
+            model = "Unicorn"
+        elif bull_fvg or bear_fvg:
+            model = "OTE 0.705"
+        elif prior_sh and prior_sl:
+            model = "Turtle Soup"
+        else:
+            model = "MSS+CISD"
+
+        # Compute realistic limit entry within impulse retracement (50% impulse / FVG boundary)
+        if side == "LONG":
+            raw_entry = float(candles[i - 2]["high"]) if bull_fvg else (cur_open + cur_close) / 2.0
+            entry = _r(min(cur_close - atr * 0.10, max(raw_entry, float(sweep_bar["low"]) + atr * 0.45)), precision)
+            raw_risk = max(entry - (float(sweep_bar["low"]) - atr * 0.25), atr * 0.8)
+            risk = min(raw_risk, atr * 4.0)
+            stop = _r(entry - risk, precision)
+            tp1 = _r(entry + risk, precision)
+            erl_candidates = [float(b["high"]) for b in candles[max(0, i - 60):i] if 2.0 <= (float(b["high"]) - entry) / risk <= 4.0]
+            tp2 = _r(min(erl_candidates), precision) if erl_candidates else _r(entry + risk * 2.0, precision)
+            if not (stop < entry < tp1 < tp2):
+                continue
+        else:
+            raw_entry = float(candles[i - 2]["low"]) if bear_fvg else (cur_open + cur_close) / 2.0
+            entry = _r(max(cur_close + atr * 0.10, min(raw_entry, float(sweep_bar["high"]) - atr * 0.45)), precision)
+            raw_risk = max((float(sweep_bar["high"]) + atr * 0.25) - entry, atr * 0.8)
+            risk = min(raw_risk, atr * 4.0)
+            stop = _r(entry + risk, precision)
+            tp1 = _r(entry - risk, precision)
+            erl_candidates = [float(b["low"]) for b in candles[max(0, i - 60):i] if 2.0 <= (entry - float(b["low"])) / risk <= 4.0]
+            tp2 = _r(max(erl_candidates), precision) if erl_candidates else _r(entry - risk * 2.0, precision)
+            if not (tp2 < tp1 < entry < stop):
+                continue
+
+        eff_risk = max(1e-6, abs(entry - stop))
+        rr = round(abs(tp2 - entry) / eff_risk, 2)
+
+        # Wait up to 14 bars for limit entry fill (abort if SL invalidated prior to fill)
+        fill_idx: Optional[int] = None
+        fill_end = min(len(candles) - 1, i + 14)
+        for j in range(i + 1, fill_end + 1):
+            jb = candles[j]
+            j_low, j_high = float(jb["low"]), float(jb["high"])
+            if side == "LONG":
+                if j_low <= stop:
+                    break
+                if j_low <= entry <= j_high or (float(jb["open"]) <= entry and float(jb["close"]) >= stop):
+                    fill_idx = j
+                    break
+            else:
+                if j_high >= stop:
+                    break
+                if j_low <= entry <= j_high or (float(jb["open"]) >= entry and float(jb["close"]) <= stop):
+                    fill_idx = j
+                    break
+
+        if fill_idx is None:
+            continue
+
+        # Simulate outcome causally from fill_idx + 1 onward under strict SL-before-TP rule
+        hit_tp1 = False
+        tp1_idx: Optional[int] = None
+        be_stopped = False
+        outcome = "OPEN"
+        hold_r = 0.0
+        be_r = 0.0
+        exit_idx = len(candles) - 1
+
+        for k in range(fill_idx + 1, len(candles)):
+            kb = candles[k]
+            k_low, k_high = float(kb["low"]), float(kb["high"])
+            if side == "LONG":
+                sl_hit = k_low <= stop
+                tp1_hit = k_high >= tp1
+                tp2_hit = k_high >= tp2
+                be_hit = hit_tp1 and tp1_idx is not None and k > tp1_idx and k_low <= entry
+            else:
+                sl_hit = k_high >= stop
+                tp1_hit = k_low <= tp1
+                tp2_hit = k_low <= tp2
+                be_hit = hit_tp1 and tp1_idx is not None and k > tp1_idx and k_high >= entry
+
+            if sl_hit:
+                exit_idx = k
+                if hit_tp1:
+                    outcome = "TP1_THEN_SL"
+                    hold_r = -1.0
+                    be_r = 0.5
+                else:
+                    outcome = "LOSS"
+                    hold_r = -1.0
+                    be_r = -1.0
+                break
+
+            if be_hit and not be_stopped:
+                be_stopped = True
+
+            if tp1_hit and not hit_tp1:
+                hit_tp1 = True
+                tp1_idx = k
+
+            if tp2_hit:
+                exit_idx = k
+                outcome = "WIN"
+                hold_r = round(rr, 2)
+                be_r = 0.5 if be_stopped else round(0.5 + 0.5 * rr, 2)
+                break
+
+        unrealized_r = round(
+            ((float(candles[-1]["close"]) - entry) if side == "LONG" else (entry - float(candles[-1]["close"]))) / eff_risk,
+            2,
+        )
+        if outcome == "OPEN" and hit_tp1:
+            be_r = 0.5
+
+        # Post-mortem autopsy (next 12 bars after exit)
+        post_slice = candles[exit_idx + 1:min(len(candles), exit_idx + 13)]
+        if outcome == "LOSS":
+            reversed_to_tp2 = any(
+                (float(b["high"]) >= tp2 if side == "LONG" else float(b["low"]) <= tp2)
+                for b in post_slice
+            )
+            post_mortem = "Stopped then hit TP2 (wider SL)" if reversed_to_tp2 else "Clean invalidation"
+        elif outcome == "TP1_THEN_SL":
+            post_mortem = "TP1 secured (+0.5R BE vs -1R Hold)"
+        elif outcome == "WIN":
+            if post_slice:
+                extra_excursion = (
+                    (max(float(b["high"]) for b in post_slice) - tp2) / eff_risk
+                    if side == "LONG"
+                    else (tp2 - min(float(b["low"]) for b in post_slice)) / eff_risk
+                )
+                post_mortem = f"Ran +{extra_excursion:.1f}R past TP2" if extra_excursion >= 0.8 else "Clean TP2 hit"
+            else:
+                post_mortem = "Clean TP2 hit"
+        else:
+            post_mortem = f"Live {unrealized_r:+.1f}R" + (" (TP1 locked)" if hit_tp1 else "")
+
+        brackets.append({
+            "id": len(brackets) + 1,
+            "model": model,
+            "side": side,
+            "signal_time": int(bar["time"]),
+            "entry_time": int(candles[fill_idx]["time"]),
+            "exit_time": int(candles[exit_idx]["time"]),
+            "entry": entry,
+            "stop": stop,
+            "tp1": tp1,
+            "tp2": tp2,
+            "rr": round(rr, 1),
+            "outcome": outcome,
+            "hold_r": hold_r,
+            "be_r": be_r,
+            "unrealized_r": unrealized_r,
+            "hit_tp1": hit_tp1,
+            "post_mortem": post_mortem,
+        })
+        next_allowed_idx = max(i + 12, fill_idx + 4)
+
+    closed = [b for b in brackets if b["outcome"] != "OPEN"]
+    wins = [b for b in closed if b["outcome"] == "WIN"]
+    tp1_be = [b for b in closed if b["outcome"] == "TP1_THEN_SL"]
+    losses = [b for b in closed if b["outcome"] == "LOSS"]
+
+    hold_pos = sum(b["hold_r"] for b in closed if b["hold_r"] > 0)
+    hold_neg = abs(sum(b["hold_r"] for b in closed if b["hold_r"] < 0))
+    be_pos = sum(b["be_r"] for b in closed if b["be_r"] > 0)
+    be_neg = abs(sum(b["be_r"] for b in closed if b["be_r"] < 0))
+
+    by_model: dict[str, dict[str, Any]] = {}
+    for b in brackets:
+        m = by_model.setdefault(b["model"], {"count": 0, "wins": 0, "tp1_be": 0, "losses": 0, "open": 0, "hold_r": 0.0, "be_r": 0.0})
+        m["count"] += 1
+        if b["outcome"] == "WIN":
+            m["wins"] += 1
+        elif b["outcome"] == "TP1_THEN_SL":
+            m["tp1_be"] += 1
+        elif b["outcome"] == "LOSS":
+            m["losses"] += 1
+        else:
+            m["open"] += 1
+        m["hold_r"] = round(m["hold_r"] + b["hold_r"], 2)
+        m["be_r"] = round(m["be_r"] + b["be_r"], 2)
+
+    closed_n = len(closed)
+    summary = {
+        "total": len(brackets),
+        "closed": closed_n,
+        "open": len(brackets) - closed_n,
+        "wins": len(wins),
+        "tp1_then_sl": len(tp1_be),
+        "losses": len(losses),
+        "win_rate_hold_pct": round((len(wins) / closed_n * 100.0), 1) if closed_n else 0.0,
+        "win_rate_be_pct": round(((len(wins) + len(tp1_be)) / closed_n * 100.0), 1) if closed_n else 0.0,
+        "hold_total_r": round(sum(b["hold_r"] for b in closed), 2),
+        "be_after_tp1_total_r": round(sum(b["be_r"] for b in closed), 2),
+        "profit_factor_hold": round(hold_pos / hold_neg, 2) if hold_neg > 0 else (99.0 if hold_pos > 0 else 0.0),
+        "profit_factor_be": round(be_pos / be_neg, 2) if be_neg > 0 else (99.0 if be_pos > 0 else 0.0),
+        "by_model": by_model,
+    }
+    return {
+        "brackets": brackets[-max_brackets:],
+        "all_count": len(brackets),
+        "summary": summary,
+    }
+
+
 def detect_ict_structure(
     candles: list[dict[str, Any]],
     precision: int = 2,
@@ -838,6 +1119,7 @@ def detect_ict_structure(
             "sessions": [],
             "dealing_range": None,
             "auto_setup": None,
+            "historical_brackets": None,
             "five_questions": {
                 "what_just_happened": "Insufficient bars for ICT structure detection.",
                 "whos_in_control": "Neutral",
@@ -894,6 +1176,11 @@ def detect_ict_structure(
         dealing_range=dealing_range,
         sessions=sessions,
         last_atr=last_atr,
+        precision=precision,
+        interval=interval,
+    )
+    historical_brackets = generate_historical_brackets(
+        candles=candles,
         precision=precision,
         interval=interval,
     )
@@ -954,6 +1241,7 @@ def detect_ict_structure(
         "sessions": sessions,
         "dealing_range": dealing_range,
         "auto_setup": auto_setup,
+        "historical_brackets": historical_brackets,
         "five_questions": {
             "what_just_happened": q1,
             "whos_in_control": ctrl,

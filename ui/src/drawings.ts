@@ -135,6 +135,47 @@ export interface IctAutoSetup {
   score: number;
 }
 
+export interface HistoricalBracket {
+  id: number;
+  model: string;
+  side: 'LONG' | 'SHORT';
+  signal_time: number;
+  entry_time: number;
+  exit_time: number;
+  entry: number;
+  stop: number;
+  tp1: number;
+  tp2: number;
+  rr: number;
+  outcome: 'WIN' | 'TP1_THEN_SL' | 'LOSS' | 'OPEN';
+  hold_r: number;
+  be_r: number;
+  unrealized_r: number;
+  hit_tp1: boolean;
+  post_mortem: string;
+}
+
+export interface HistoricalBracketsSummary {
+  total: number;
+  closed: number;
+  open: number;
+  wins: number;
+  tp1_then_sl: number;
+  losses: number;
+  win_rate_hold_pct: number;
+  win_rate_be_pct: number;
+  hold_total_r: number;
+  be_after_tp1_total_r: number;
+  profit_factor_hold: number;
+  profit_factor_be: number;
+}
+
+export interface HistoricalBracketsPayload {
+  brackets: HistoricalBracket[];
+  all_count: number;
+  summary: HistoricalBracketsSummary;
+}
+
 export interface IctStructurePayload {
   swings: IctSwing[];
   levels: IctLevel[];
@@ -143,6 +184,7 @@ export interface IctStructurePayload {
   sessions?: IctSession[];
   dealing_range: DealingRange | null;
   auto_setup?: IctAutoSetup | null;
+  historical_brackets?: HistoricalBracketsPayload | null;
 }
 
 export interface AgentAnnotationsPayload {
@@ -250,6 +292,7 @@ export class ChartDrawingManager {
   private showPdOte = false;
   private showSessions = false;
   private showAutoSetup = true;
+  private showBrackets = false;
 
   private drawings: UserDrawing[] = [];
   private selectedId: string | null = null;
@@ -293,12 +336,14 @@ export class ChartDrawingManager {
     showPdOte: boolean,
     showSessions = false,
     showAutoSetup = true,
+    showBrackets = false,
   ) {
     this.ictData = ict;
     this.showIct = showIct;
     this.showPdOte = showPdOte;
     this.showSessions = showSessions;
     this.showAutoSetup = showAutoSetup;
+    this.showBrackets = showBrackets;
     this.scheduleDraw();
   }
 
@@ -853,7 +898,10 @@ export class ChartDrawingManager {
 
     if (this.showAutoSetup && this.ictData?.auto_setup) {
       const setup = this.ictData.auto_setup;
-      if (!hasCustomPos && setup.position) {
+      const openCoversLive = Boolean(
+        this.showBrackets && this.ictData.historical_brackets?.brackets.some((b) => b.outcome === 'OPEN'),
+      );
+      if (!hasCustomPos && !openCoversLive && setup.position) {
         this.drawAgentPosition(ctx, maxDrawW, maxY, setup.position);
       }
       if (!hasCustomCallouts && setup.callouts) {
@@ -862,6 +910,10 @@ export class ChartDrawingManager {
       if (setup.cisd) {
         this.drawLevelLine(ctx, maxDrawW, maxY, setup.cisd);
       }
+    }
+
+    if (this.showBrackets && this.ictData?.historical_brackets) {
+      this.drawHistoricalBrackets(ctx, maxDrawW, maxY, this.ictData.historical_brackets);
     }
 
     // 3. Auto ICT Lines & Deferred Non-Colliding Labels
@@ -886,6 +938,76 @@ export class ChartDrawingManager {
         ? [...this.draftPoints, this.hoverPoint]
         : [...this.draftPoints];
       this.drawUserItem(ctx, maxDrawW, maxY, { id: 'draft', tool: this.activeTool, points: pts }, false, true);
+    }
+  }
+
+  private drawHistoricalBrackets(
+    ctx: CanvasRenderingContext2D,
+    maxDrawW: number,
+    maxY: number,
+    payload: HistoricalBracketsPayload,
+  ) {
+    const candles = this.opts.getCandles();
+    const lastTime = candles.length ? candles[candles.length - 1].time : 0;
+    const step = candles.length >= 2 ? Math.max(60, lastTime - candles[candles.length - 2].time) : 300;
+    const clampY = (y: number) => Math.max(4, Math.min(maxY + 12, y));
+
+    for (const b of payload.brackets) {
+      const x1Raw = this.timeToX(b.entry_time);
+      const x2Raw = b.outcome === 'OPEN' ? this.timeToX(lastTime + step * 8) : this.timeToX(b.exit_time);
+      if (x1Raw === null || x2Raw === null) continue;
+      if (x2Raw < 0 || x1Raw > maxDrawW) continue;
+      const x1 = Math.max(0, x1Raw);
+      const right = Math.min(maxDrawW - 4, Math.max(x1 + 18, x2Raw));
+      const rw = right - x1;
+      if (rw < 8) continue;
+
+      const yEntry = this.priceToY(b.entry);
+      const yStop = this.priceToY(b.stop);
+      const yTp2 = this.priceToY(b.tp2);
+      if (yEntry === null || yStop === null || yTp2 === null) continue;
+
+      ctx.save();
+      const tpTop = Math.min(clampY(yEntry), clampY(yTp2));
+      const tpBot = Math.max(clampY(yEntry), clampY(yTp2));
+      ctx.fillStyle = b.outcome === 'OPEN' ? 'rgba(38, 166, 154, 0.22)' : 'rgba(38, 166, 154, 0.14)';
+      ctx.fillRect(x1, tpTop, rw, Math.max(2, tpBot - tpTop));
+
+      const slTop = Math.min(clampY(yEntry), clampY(yStop));
+      const slBot = Math.max(clampY(yEntry), clampY(yStop));
+      ctx.fillStyle = b.outcome === 'OPEN' ? 'rgba(239, 83, 80, 0.18)' : 'rgba(239, 83, 80, 0.12)';
+      ctx.fillRect(x1, slTop, rw, Math.max(2, slBot - slTop));
+
+      ctx.strokeStyle = 'rgba(100, 116, 139, 0.65)';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(x1, yEntry);
+      ctx.lineTo(x1 + rw, yEntry);
+      ctx.stroke();
+
+      let accent = '#3b82f6';
+      let badge = `${b.model} OPEN ${b.unrealized_r >= 0 ? '+' : ''}${b.unrealized_r.toFixed(1)}R`;
+      if (b.outcome === 'WIN') {
+        accent = '#10b981';
+        badge = `${b.model} +${b.hold_r.toFixed(1)}R`;
+      } else if (b.outcome === 'TP1_THEN_SL') {
+        accent = '#f59e0b';
+        badge = `${b.model} TP1->BE (+0.5R)`;
+      } else if (b.outcome === 'LOSS') {
+        accent = '#ef4444';
+        badge = `${b.model} -1.0R`;
+      }
+
+      ctx.font = '600 9.5px Inter, system-ui, sans-serif';
+      const tw = ctx.measureText(badge).width;
+      const pw = tw + 8;
+      const bx = Math.max(6, Math.min(maxDrawW - pw - 4, x1 + 2));
+      const anchorY = b.outcome === 'WIN' ? clampY(yTp2) : b.outcome === 'LOSS' ? clampY(yStop) : clampY(yEntry);
+      const slot = this.reserveLabelRect(bx, Math.max(18, Math.min(maxY - 16, anchorY - 8)), pw, 15, 18, maxY, 32);
+      if (slot) {
+        this.drawCompactTag(ctx, slot.x, slot.y + 8, badge, accent);
+      }
+      ctx.restore();
     }
   }
 

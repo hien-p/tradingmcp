@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 from tradingmcp.core.services.ict_structure_service import (
     detect_ict_structure,
+    generate_historical_brackets,
     normalize_annotations,
 )
 
@@ -176,3 +177,33 @@ def test_normalize_annotations_handles_valid_and_invalid_payloads():
     assert len(norm["positions"]) == 1
     assert len(norm["callouts"]) == 1
     assert norm["fib"]["direction"] == "BULL"
+
+
+def test_generate_historical_brackets_causal_and_postmortem():
+    base_ts = int(datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc).timestamp())
+    prefix = [
+        {"time": base_ts + idx * 300, "open": 3790.0, "high": 3791.5, "low": 3788.5, "close": 3790.0, "volume": 150.0}
+        for idx in range(16)
+    ]
+    sample = _ict_sample_candles()
+    shifted_sample = [{**b, "time": base_ts + (16 + idx) * 300} for idx, b in enumerate(sample)]
+    # Retest into Bull displacement FVG/50% mid (~3771), then push through TP1 and TP2 (~3810)
+    follow = [
+        {"time": base_ts + 40 * 300, "open": 3783.0, "high": 3784.0, "low": 3770.0, "close": 3776.0, "volume": 220.0},
+        {"time": base_ts + 41 * 300, "open": 3776.0, "high": 3795.0, "low": 3775.0, "close": 3794.0, "volume": 240.0},
+        {"time": base_ts + 42 * 300, "open": 3794.0, "high": 3812.0, "low": 3793.0, "close": 3810.0, "volume": 260.0},
+        {"time": base_ts + 43 * 300, "open": 3810.0, "high": 3825.0, "low": 3808.0, "close": 3822.0, "volume": 250.0},
+    ]
+    bars = prefix + shifted_sample + follow
+
+    hb = generate_historical_brackets(bars, precision=2, interval="5m", max_brackets=12)
+    assert hb is not None
+    assert hb["summary"]["total"] >= 1
+    for br in hb["brackets"]:
+        assert br["signal_time"] < br["entry_time"] <= br["exit_time"]
+        assert br["outcome"] in {"WIN", "TP1_THEN_SL", "LOSS", "OPEN"}
+        assert isinstance(br["post_mortem"], str) and br["post_mortem"]
+        if br["side"] == "LONG":
+            assert br["stop"] < br["entry"] < br["tp1"] < br["tp2"]
+        else:
+            assert br["tp2"] < br["tp1"] < br["entry"] < br["stop"]
