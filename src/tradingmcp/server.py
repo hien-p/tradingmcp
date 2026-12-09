@@ -14,7 +14,7 @@ import argparse
 import asyncio
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Union
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
@@ -439,7 +439,7 @@ def _chart_call_result(
     strategy: Optional[str],
     exchange: Optional[str],
     source: str = "auto",
-    annotations: Optional[str] = None,
+    annotations: Union[str, dict[str, Any], None] = None,
 ) -> CallToolResult:
     payload = get_chart_data(
         symbol=symbol,
@@ -502,7 +502,7 @@ def trading_chart(
     strategy: Optional[str] = None,
     exchange: Optional[str] = None,
     source: str = "auto",
-    annotations: Optional[str] = None,
+    annotations: Union[str, dict[str, Any], None] = None,
 ) -> CallToolResult:
     """Open an interactive candlestick chart with indicators, ICT/SMC structure, drawing tools, and backtests.
 
@@ -554,7 +554,7 @@ def app_chart_data(
     strategy: Optional[str] = None,
     exchange: Optional[str] = None,
     source: str = "auto",
-    annotations: Optional[str] = None,
+    annotations: Union[str, dict[str, Any], None] = None,
 ) -> CallToolResult:
     """App-only chart loader invoked by the interactive chart UI when switching tickers or indicators."""
     try:
