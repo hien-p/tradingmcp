@@ -235,8 +235,8 @@ RELEASE_NOTES_*.md
 Untitled-*
 
 # npm config (this is a Python project)
-package.json
-package-lock.json
+/package.json
+/package-lock.json
 node_modules/
 
 # Build artifacts that shouldn't be committed

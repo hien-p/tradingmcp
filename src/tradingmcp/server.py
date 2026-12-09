@@ -13,10 +13,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+from pathlib import Path
 from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 # ── Service imports ────────────────────────────────────────────────────────────
 from tradingmcp.core.services.marketaux_service import (
@@ -46,6 +47,11 @@ from tradingmcp.core.services.backtest_service import (
     compare_strategies as _compare_strategies,
     walk_forward_backtest,
 )
+from tradingmcp.core.services.chart_service import (
+    format_chart_summary,
+    get_chart_data,
+    get_watchlist_quotes,
+)
 from tradingmcp.core.utils.validators import (
     normalize_yahoo_symbol,
     yahoo_metal_futures,
@@ -59,14 +65,16 @@ mcp = FastMCP(
     name="TradingMCP",
     instructions=(
         "Market analysis tools for AI assistants. "
-        "Quotes and a global market snapshot for stocks, ETFs, indices, crypto, FX and "
+        "Interactive candlestick charts with indicators, smart-money flows, and "
+        "backtest trade markers via trading_chart (Antigravity MCP App); "
+        "quotes and a global market snapshot for stocks, ETFs, indices, crypto, FX and "
         "metals (Yahoo Finance); extended-hours prices and options chains for US stocks; "
         "smart-money style analysis from price and volume history; strategy backtests "
         "with walk-forward validation; licensed news and sentiment (Marketaux). "
-        "Tools: yahoo_price, market_snapshot, bitcoin_market_pulse, stock_extended_hours, "
-        "stock_options_chain, stock_options_unusual_activity, smart_money_analysis, "
-        "egx_smart_money_scanner, backtest_strategy, compare_strategies, "
-        "walk_forward_backtest_strategy, market_sentiment, financial_news."
+        "Tools: trading_chart, yahoo_price, market_snapshot, bitcoin_market_pulse, "
+        "stock_extended_hours, stock_options_chain, stock_options_unusual_activity, "
+        "smart_money_analysis, egx_smart_money_scanner, backtest_strategy, "
+        "compare_strategies, walk_forward_backtest_strategy, market_sentiment, financial_news."
     ),
 )
 
@@ -404,6 +412,166 @@ def stock_options_unusual_activity(
         return get_unusual_options_activity(symbol, top_n, min_volume, expiries)
     except Exception as e:
         return exception_to_envelope(e, context="stock_options_unusual_activity")
+
+
+# ── Interactive Chart MCP App (Antigravity inline, side pane, and sidebar) ─────
+
+CHART_APP_URI = "ui://tradingmcp/chart.html"
+_CHART_APP_PATH = Path(__file__).resolve().parent / "ui" / "chart_app.html"
+
+
+def _load_chart_app_html() -> str:
+    override = os.environ.get("TRADINGMCP_CHART_HTML")
+    target = Path(override) if override and Path(override).is_file() else _CHART_APP_PATH
+    return target.read_text(encoding="utf-8")
+
+
+def _chart_call_result(
+    symbol: str,
+    period: str,
+    interval: str,
+    indicators: str,
+    strategy: Optional[str],
+    exchange: Optional[str],
+) -> CallToolResult:
+    payload = get_chart_data(
+        symbol=symbol,
+        period=period,
+        interval=interval,
+        indicators=indicators,
+        strategy=strategy,
+        exchange=exchange,
+    )
+    if not payload.get("ok"):
+        err = payload.get("error") or {}
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"Chart error: {msg}")],
+            structuredContent={"ok": False, "error": err},
+            isError=True,
+        )
+    summary = format_chart_summary(payload)
+    return CallToolResult(
+        content=[TextContent(type="text", text=summary)],
+        structuredContent=payload,
+    )
+
+
+@mcp.resource(
+    CHART_APP_URI,
+    name="TradingMCP Interactive Chart",
+    description="Interactive candlestick, indicator, smart-money, and backtest chart viewer",
+    mime_type="text/html;profile=mcp-app",
+    meta={"ui": {"prefersBorder": False}},
+)
+def trading_chart_app_html() -> str:
+    return _load_chart_app_html()
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Interactive Trading Chart",
+        readOnlyHint=True,
+        destructiveHint=False,
+        openWorldHint=True,
+    ),
+    meta={
+        "ui": {"resourceUri": CHART_APP_URI},
+        "com.google.antigravity/ui": {
+            "entrypoints": [
+                {"type": "aux_pane", "title": "Trading Chart"},
+                {"type": "global", "title": "TradingMCP"},
+            ]
+        },
+    },
+)
+def trading_chart(
+    symbol: str = "BTC-USD",
+    period: str = "6mo",
+    interval: str = "1d",
+    indicators: str = "ema20,ema50,volume,rsi",
+    strategy: Optional[str] = None,
+    exchange: Optional[str] = None,
+) -> CallToolResult:
+    """Open an interactive candlestick chart with indicators, smart-money read, and backtest markers.
+
+    Renders natively inside Antigravity (inline in conversation, side pane, or full sidebar).
+    All arguments are optional so side-pane and sidebar entrypoints work with zero parameters.
+
+    Args:
+        symbol: Ticker or alias (BTC-USD, XAUUSD, EURUSD=X, AAPL, NVDA, COMI, THYAO.IS)
+        period: History range: 1d | 5d | 1mo | 3mo | 6mo | 1y | 2y | 5y (default 6mo)
+        interval: Bar timeframe: 5m | 15m | 30m | 1h | 1d | 1wk (default 1d)
+        indicators: Comma-separated overlays/oscillators: ema20, ema50, sma200,
+            bollinger, supertrend, donchian, volume, rsi, macd, smart_money
+        strategy: Optional strategy backtest overlay: rsi | bollinger | macd | ema_cross |
+            supertrend | donchian | rsi_pullback | keltner_breakout | triple_ema
+        exchange: Optional exchange mapping (EGX -> .CA, BIST -> .IS, TADAWUL -> .SR)
+    """
+    try:
+        return _chart_call_result(symbol, period, interval, indicators, strategy, exchange)
+    except Exception as e:
+        err = exception_to_envelope(e, context="trading_chart")
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"Chart error: {err}")],
+            structuredContent={"ok": False, "error": err},
+            isError=True,
+        )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Chart Data Loader",
+        readOnlyHint=True,
+        destructiveHint=False,
+        openWorldHint=True,
+    ),
+    meta={"ui": {"visibility": ["app"]}},
+)
+def app_chart_data(
+    symbol: str = "BTC-USD",
+    period: str = "6mo",
+    interval: str = "1d",
+    indicators: str = "ema20,ema50,volume,rsi",
+    strategy: Optional[str] = None,
+    exchange: Optional[str] = None,
+) -> CallToolResult:
+    """App-only chart loader invoked by the interactive chart UI when switching tickers or indicators."""
+    try:
+        return _chart_call_result(symbol, period, interval, indicators, strategy, exchange)
+    except Exception as e:
+        err = exception_to_envelope(e, context="app_chart_data")
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"Chart error: {err}")],
+            structuredContent={"ok": False, "error": err},
+            isError=True,
+        )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Watchlist Quotes Loader",
+        readOnlyHint=True,
+        destructiveHint=False,
+        openWorldHint=True,
+    ),
+    meta={"ui": {"visibility": ["app"]}},
+)
+async def app_watchlist_quotes(symbols: Optional[list[str]] = None) -> CallToolResult:
+    """App-only parallel quote fetcher for the chart watchlist bar."""
+    try:
+        data = await get_watchlist_quotes(symbols)
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"Loaded {len(data.get('quotes', []))} quotes")],
+            structuredContent=data,
+        )
+    except Exception as e:
+        err = exception_to_envelope(e, context="app_watchlist_quotes")
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"Watchlist error: {err}")],
+            structuredContent={"quotes": [], "error": err},
+            isError=True,
+        )
 
 
 # ── Health endpoint (streamable-http transport) ───────────────────────────────

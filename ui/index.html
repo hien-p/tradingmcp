@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TradingMCP Chart</title>
+  </head>
+  <body>
+    <div id="app" class="shell">
+      <header class="topbar">
+        <div class="brand-row">
+          <form id="symbol-form" class="symbol-form" autocomplete="off">
+            <input
+              id="symbol-input"
+              class="symbol-input"
+              type="text"
+              placeholder="Symbol (BTC-USD, XAUUSD, NVDA, COMI)"
+              aria-label="Ticker symbol"
+            />
+            <button id="load-btn" class="btn btn-primary" type="submit">Load</button>
+          </form>
+
+          <div class="quote-readout">
+            <div class="quote-symbol-wrap">
+              <span id="quote-symbol" class="quote-symbol">--</span>
+              <span id="quote-meta-badge" class="badge">--</span>
+            </div>
+            <div class="quote-price-wrap">
+              <span id="quote-price" class="quote-price">--</span>
+              <span id="quote-change" class="quote-change">--</span>
+            </div>
+          </div>
+
+          <div class="action-group">
+            <button id="fit-btn" class="btn btn-ghost" type="button" title="Fit chart">Fit</button>
+            <button id="attach-btn" class="btn btn-ghost hidden" type="button" title="Attach chart context to next message">Attach</button>
+            <button id="ask-btn" class="btn btn-ghost hidden" type="button" title="Ask Antigravity to analyze this chart">Analyze</button>
+          </div>
+        </div>
+
+        <div id="watchlist-strip" class="watchlist-strip" aria-label="Quick watchlist"></div>
+
+        <div class="controls-row">
+          <div class="control-cluster" role="group" aria-label="Interval">
+            <span class="cluster-label">TF</span>
+            <div id="interval-pills" class="pill-group"></div>
+          </div>
+          <div class="control-cluster" role="group" aria-label="Period">
+            <span class="cluster-label">Range</span>
+            <div id="period-pills" class="pill-group"></div>
+          </div>
+          <div class="control-cluster" role="group" aria-label="Overlays">
+            <span class="cluster-label">Overlays</span>
+            <div id="overlay-pills" class="pill-group"></div>
+          </div>
+          <div class="control-cluster" role="group" aria-label="Oscillator pane">
+            <span class="cluster-label">Pane</span>
+            <div id="pane-pills" class="pill-group"></div>
+          </div>
+          <div class="control-cluster">
+            <label class="cluster-label" for="strategy-select">Backtest</label>
+            <select id="strategy-select" class="select-input">
+              <option value="">Off</option>
+              <option value="supertrend">Supertrend</option>
+              <option value="rsi">RSI</option>
+              <option value="macd">MACD</option>
+              <option value="ema_cross">EMA 20/50</option>
+              <option value="bollinger">Bollinger</option>
+              <option value="donchian">Donchian</option>
+              <option value="rsi_pullback">RSI Pullback</option>
+              <option value="keltner_breakout">Keltner</option>
+              <option value="triple_ema">Triple EMA</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="notice-bar" class="notice-bar hidden"></div>
+        <div id="bt-strip" class="bt-strip hidden"></div>
+      </header>
+
+      <main class="charts-stage">
+        <section class="pane pane-main">
+          <div id="main-legend" class="chart-legend"></div>
+          <div id="main-chart" class="chart-canvas"></div>
+          <div id="loading-overlay" class="loading-overlay hidden">
+            <span class="spinner"></span>
+            <span id="loading-text">Loading market data...</span>
+          </div>
+          <div id="error-overlay" class="error-overlay hidden"></div>
+        </section>
+
+        <section id="sub-pane" class="pane pane-sub">
+          <div id="sub-legend" class="chart-legend"></div>
+          <div id="sub-chart" class="chart-canvas"></div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

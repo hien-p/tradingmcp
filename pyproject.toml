@@ -42,6 +42,9 @@ where = ["src"]
 # from an earlier layout, a scratch module) must never end up in a release.
 include = ["tradingmcp*"]
 
+[tool.setuptools.package-data]
+tradingmcp = ["ui/*.html"]
+
 [tool.uv]
 dev-dependencies = [
     "pytest>=9.0.3",

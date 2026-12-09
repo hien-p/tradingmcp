@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "tradingmcp": {
+      "command": "bash",
+      "args": ["${PLUGIN_ROOT}/bin/tradingmcp-mcp"]
+    }
+  }
+}

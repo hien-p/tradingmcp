@@ -1,0 +1,21 @@
+{
+  "name": "tradingmcp",
+  "displayName": "TradingMCP",
+  "version": "1.1.0",
+  "description": "Market analysis MCP server with interactive Antigravity candlestick charts, indicators, smart-money flows, options chains, walk-forward backtests, and news sentiment.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "hien-p (based on atilaahmettaner/tradingmcp)",
+    "url": "https://github.com/hien-p/tradingmcp"
+  },
+  "homepage": "https://github.com/hien-p/tradingmcp",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hien-p/tradingmcp"
+  },
+  "suggestedPrompts": [
+    "Open an interactive trading chart for BTC-USD with EMA 20/50 and Supertrend backtest",
+    "Show me a 1h chart for XAUUSD with Smart Money flow and RSI",
+    "Compare all 9 backtest strategies on NVDA over 1 year and chart the winner"
+  ]
+}
