@@ -634,7 +634,7 @@ def _detect_mss(
                 "direction": "BEAR",
                 "label": f"Bear {label}",
             })
-    return events[-1:]
+    return events[-4:]
 
 
 def _compute_dealing_range(
@@ -1913,7 +1913,7 @@ def detect_ict_structure(
     last_time = int(candles[-1]["time"])
     recent_after = int(candles[-min(80, len(candles))]["time"])
 
-    # Clean GTrader liquidity lines (max 5 total, >= 0.8-1.2 ATR separated)
+    # Clean GTrader liquidity lines (max 7 total, >= 0.8-1.2 ATR separated)
     levels: list[dict[str, Any]] = []
 
     def _too_close(price: float, min_sep: float) -> bool:
@@ -1941,10 +1941,10 @@ def detect_ict_structure(
     # Latest completed/active Asia High/Low & London High/Low (kept clean like GTrader charts)
     for kind, hi_lbl, lo_lbl in (("ASIA", "Asia high", "Asia low"), ("LONDON", "London high", "London low")):
         matches = [s for s in sessions if s["kind"] == kind]
-        if not matches or len(levels) >= 5:
+        if not matches or len(levels) >= 7:
             continue
         s = matches[-1]
-        if len(levels) < 5 and not _too_close(float(s["high"]), last_atr * 0.8):
+        if len(levels) < 7 and not _too_close(float(s["high"]), last_atr * 0.8):
             levels.append({
                 "price": s["high"],
                 "label": hi_lbl,
@@ -1953,7 +1953,7 @@ def detect_ict_structure(
                 "color": "#dc2626",
                 "style": "solid",
             })
-        if len(levels) < 5 and not _too_close(float(s["low"]), last_atr * 0.8):
+        if len(levels) < 7 and not _too_close(float(s["low"]), last_atr * 0.8):
             levels.append({
                 "price": s["low"],
                 "label": lo_lbl,
@@ -1967,9 +1967,9 @@ def detect_ict_structure(
     below_swings = [s for s in swings if s["kind"] == "SL" and s["price"] <= cur_close - last_atr * 1.2]
     bsl = min(above_swings, key=lambda s: s["price"]) if above_swings else None
     ssl = max(below_swings, key=lambda s: s["price"]) if below_swings else None
-    if bsl and len(levels) < 5 and not _too_close(float(bsl["price"]), last_atr * 0.9):
+    if bsl and len(levels) < 7 and not _too_close(float(bsl["price"]), last_atr * 0.9):
         levels.append({"price": bsl["price"], "label": "BSL", "t1": bsl["time"], "t2": last_time, "color": "#dc2626", "style": "solid"})
-    if ssl and len(levels) < 5 and not _too_close(float(ssl["price"]), last_atr * 0.9):
+    if ssl and len(levels) < 7 and not _too_close(float(ssl["price"]), last_atr * 0.9):
         levels.append({"price": ssl["price"], "label": "SSL", "t1": ssl["time"], "t2": last_time, "color": "#dc2626", "style": "solid"})
 
     mo = _compute_midnight_open(candles, interval, precision)
@@ -1978,7 +1978,7 @@ def detect_ict_structure(
 
     zones = _prune_overlapping_zones(
         [*fvgs, *bprs, *obs],
-        max_total=2,
+        max_total=6,
         cur_close=cur_close,
         atr_ref=last_atr,
         recent_after_time=recent_after,

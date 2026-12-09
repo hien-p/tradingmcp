@@ -220,7 +220,7 @@ const state = {
   interval: '1d',
   period: '6mo',
   source: 'auto',
-  overlays: new Set<string>(['volume', 'ict', 'brackets']),
+  overlays: new Set<string>(['ema20', 'ema50', 'volume', 'ict', 'pd_ote', 'sessions', 'auto_setup']),
   pane: 'rsi' as SubPaneMode,
   strategy: '',
   showFiveQ: false,
@@ -836,6 +836,10 @@ function renderPayload(payload: ChartPayload) {
   drawingManager.setAgentAnnotations(payload.agent_annotations ?? null);
   drawingManager.resize();
   requestAnimationFrame(() => drawingManager.scheduleDraw());
+  window.setTimeout(() => {
+    drawingManager.resize();
+    drawingManager.scheduleDraw();
+  }, 180);
   renderFiveQuestions(payload);
 
   renderControls();

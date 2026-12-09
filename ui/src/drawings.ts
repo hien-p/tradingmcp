@@ -347,6 +347,10 @@ export class ChartDrawingManager {
 
     this.buildToolbar();
     this.bindEvents();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(() => this.resize());
+      ro.observe(this.opts.paneEl);
+    }
   }
 
   public setIctOverlay(
@@ -899,23 +903,7 @@ export class ChartDrawingManager {
       ? this.selectVisibleBrackets(maxDrawW, this.ictData.historical_brackets)
       : [];
 
-    const zoneOverlapsBracket = (z: IctZone) => {
-      if (visibleBrackets.length === 0) return false;
-      for (const item of visibleBrackets) {
-        const b = item.bracket;
-        const bEndT = b.outcome === 'OPEN' ? Number.MAX_SAFE_INTEGER : b.exit_time;
-        const timeOv = Math.min(z.t2, bEndT) >= Math.max(z.t1, b.entry_time);
-        const bHi = Math.max(b.stop, b.tp2);
-        const bLo = Math.min(b.stop, b.tp2);
-        const priceOv = Math.min(z.top, bHi) >= Math.max(z.bottom, bLo);
-        if (timeOv && priceOv) return true;
-      }
-      return false;
-    };
-
-    const visibleIctZones = this.showIct && this.ictData
-      ? this.ictData.zones.filter((z) => !zoneOverlapsBracket(z))
-      : [];
+    const visibleIctZones = this.showIct && this.ictData ? this.ictData.zones : [];
 
     // 1. Background Layers (Killzones, ICT Macros, Dealing Range & Localized PDA Zones)
     if (this.showSessions && this.ictData?.sessions) {
@@ -1297,21 +1285,34 @@ export class ChartDrawingManager {
     if (rectW < 6) return;
 
     const isLight = this.opts.getTheme() === 'light';
-    let fill = 'rgba(245, 180, 120, 0.20)';
-    let midCol = isLight ? 'rgba(71, 85, 105, 0.55)' : 'rgba(203, 213, 225, 0.50)';
+    let fill = 'rgba(245, 180, 120, 0.22)';
+    let border = 'rgba(217, 119, 6, 0.55)';
+    let midCol = isLight ? 'rgba(71, 85, 105, 0.65)' : 'rgba(203, 213, 225, 0.60)';
     if (z.color) {
       fill = z.color;
     } else if (z.kind === 'UNICORN') {
-      fill = 'rgba(56, 189, 248, 0.16)';
+      fill = 'rgba(56, 189, 248, 0.22)';
+      border = 'rgba(14, 165, 233, 0.65)';
     } else if (z.kind === 'BPR') {
-      fill = 'rgba(139, 92, 246, 0.16)';
+      fill = 'rgba(139, 92, 246, 0.22)';
+      border = 'rgba(124, 58, 237, 0.65)';
     } else if (z.kind === 'OB' || z.kind === 'BB') {
-      fill = 'rgba(244, 114, 182, 0.16)';
+      fill = 'rgba(244, 114, 182, 0.20)';
+      border = 'rgba(219, 39, 119, 0.60)';
+    } else if (z.direction === 'BULL') {
+      fill = 'rgba(59, 130, 246, 0.22)';
+      border = 'rgba(37, 99, 235, 0.60)';
+    } else if (z.direction === 'BEAR') {
+      fill = 'rgba(239, 68, 68, 0.20)';
+      border = 'rgba(220, 38, 38, 0.58)';
     }
 
     ctx.save();
     ctx.fillStyle = fill;
     ctx.fillRect(left, yTop, rectW, rectH);
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(left, yTop, rectW, rectH);
     if (z.show_midline !== false && rectH >= 10) {
       const yMid = (yTop + yBot) / 2;
       ctx.strokeStyle = midCol;

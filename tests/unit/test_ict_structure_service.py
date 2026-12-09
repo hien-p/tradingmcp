@@ -67,10 +67,10 @@ def test_detect_ict_structure_extracts_swings_fvg_mss_pdh_and_five_q():
     assert "PDH" in lvl_labels
     assert "PDL" in lvl_labels
 
-    assert len(res["zones"]) <= 2
+    assert len(res["zones"]) <= 6
     zone_kinds = {z["kind"] for z in res["zones"]}
     assert "FVG" in zone_kinds or "iFVG" in zone_kinds
-    assert 0 <= len(res["mss"]) <= 1
+    assert 0 <= len(res["mss"]) <= 4
     assert "sessions" in res
     assert "macros" in res
     assert isinstance(res["sessions"], list)
@@ -102,8 +102,8 @@ def test_detect_ict_structure_prunes_overlaps_and_extracts_killzone_sessions():
         price = c
 
     res = detect_ict_structure(bars, precision=2, interval="5m")
-    assert len(res["zones"]) <= 2
-    assert len(res["mss"]) <= 1
+    assert len(res["zones"]) <= 6
+    assert len(res["mss"]) <= 4
     for z in res["zones"]:
         assert z["t2"] - z["t1"] <= 18 * 300
     session_kinds = {s["kind"] for s in res["sessions"]}

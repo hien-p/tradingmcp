@@ -83,7 +83,7 @@ VALID_INDICATORS = (
     "auto_setup",
     "brackets",
 )
-DEFAULT_INDICATORS = ("volume", "rsi", "ict", "brackets")
+DEFAULT_INDICATORS = ("ema20", "ema50", "volume", "rsi", "ict", "pd_ote", "sessions", "auto_setup")
 DEFAULT_WATCHLIST = ["BTC-USD", "XAUUSD", "ETH-USD", "EURUSD=X", "NVDA", "AAPL", "SPY"]
 
 
@@ -464,7 +464,7 @@ def get_chart_data(
     symbol: str = "BTC-USD",
     period: str = "6mo",
     interval: str = "1d",
-    indicators: Union[str, list[str], tuple[str, ...], None] = "volume,rsi,ict,brackets",
+    indicators: Union[str, list[str], tuple[str, ...], None] = "ema20,ema50,volume,rsi,ict,pd_ote,sessions,auto_setup",
     strategy: Optional[str] = None,
     exchange: Optional[str] = None,
     source: str = "auto",
