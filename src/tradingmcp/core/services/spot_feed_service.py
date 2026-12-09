@@ -252,6 +252,8 @@ def read_optional_mt5_spot(pair_key: str, max_age_sec: float = 60.0) -> Optional
 
     now_ms = time.time() * 1000.0
     target = (pair_key or "").strip().upper()
+    best: Optional[dict[str, Any]] = None
+    best_ts = -1.0
     for edition, hb in data.items():
         if not isinstance(hb, dict):
             continue
@@ -271,13 +273,15 @@ def read_optional_mt5_spot(pair_key: str, max_age_sec: float = 60.0) -> Optional
         bid_f, ask_f = float(bid), float(ask)
         if bid_f <= 0 or ask_f < bid_f:
             continue
-        return {
-            "bid": bid_f,
-            "ask": ask_f,
-            "mid": (bid_f + ask_f) / 2.0,
-            "source": f"MT5:{edition}",
-        }
-    return None
+        if ts_ms > best_ts:
+            best_ts = ts_ms
+            best = {
+                "bid": bid_f,
+                "ask": ask_f,
+                "mid": (bid_f + ask_f) / 2.0,
+                "source": f"MT5:{edition}",
+            }
+    return best
 
 
 _MT5_TIMEFRAMES: dict[str, tuple[str, int]] = {
@@ -306,7 +310,7 @@ def fetch_optional_mt5_bridge_candles(
     interval: str = "5m",
     period: str = "5d",
     precision: Optional[int] = None,
-    timeout_sec: float = 2.5,
+    timeout_sec: float = 4.0,
 ) -> Optional[dict[str, Any]]:
     """Fetch 0-delay live OHLCV bars from an optional local MT5 TCP bridge when configured."""
     raw_port = os.environ.get("TRADINGMCP_MT5_BRIDGE_PORT", "").strip()

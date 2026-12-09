@@ -219,7 +219,7 @@ const state = {
   interval: '1d',
   period: '6mo',
   source: 'auto',
-  overlays: new Set<string>(['ema20', 'ema50', 'volume', 'ict', 'auto_setup', 'brackets']),
+  overlays: new Set<string>(['ema20', 'ema50', 'volume', 'ict', 'brackets']),
   pane: 'rsi' as SubPaneMode,
   strategy: '',
   showFiveQ: false,
@@ -1050,6 +1050,11 @@ function renderControls() {
         state.overlays.delete(ov.id);
       } else {
         state.overlays.add(ov.id);
+        if (ov.id === 'brackets') {
+          state.overlays.delete('auto_setup');
+        } else if (ov.id === 'auto_setup') {
+          state.overlays.delete('brackets');
+        }
       }
       const clientOnly = new Set(['ict', 'pd_ote', 'sessions', 'auto_setup', 'brackets']);
       if (clientOnly.has(ov.id) && state.payload?.ict_structure) {

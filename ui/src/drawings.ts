@@ -900,26 +900,26 @@ export class ChartDrawingManager {
       if (this.agentData.fib) this.drawFibBox(ctx, maxDrawW, maxY, this.agentData.fib);
     }
 
+    const showHistoricalActive = Boolean(
+      this.showBrackets && this.ictData?.historical_brackets && this.ictData.historical_brackets.brackets.length > 0,
+    );
+
     if (this.showAutoSetup && this.ictData?.auto_setup) {
       const setup = this.ictData.auto_setup;
-      const hasHistoricalBrackets = Boolean(
-        this.showBrackets && this.ictData.historical_brackets && this.ictData.historical_brackets.brackets.length > 0,
-      );
-      const openCoversLive = Boolean(
-        this.showBrackets && this.ictData.historical_brackets?.brackets.some((b) => b.outcome === 'OPEN'),
-      );
-      if (!hasCustomPos && !openCoversLive && !hasHistoricalBrackets && setup.position) {
-        this.drawAgentPosition(ctx, maxDrawW, maxY, setup.position);
-      }
-      if (!hasCustomCallouts && setup.callouts) {
-        for (const co of setup.callouts) this.drawCallout(ctx, co, maxDrawW, maxY);
+      if (!showHistoricalActive) {
+        if (!hasCustomPos && setup.position) {
+          this.drawAgentPosition(ctx, maxDrawW, maxY, setup.position);
+        }
+        if (!hasCustomCallouts && setup.callouts) {
+          for (const co of setup.callouts) this.drawCallout(ctx, co, maxDrawW, maxY);
+        }
       }
       if (setup.cisd) {
         this.drawLevelLine(ctx, maxDrawW, maxY, setup.cisd);
       }
     }
 
-    if (this.showBrackets && this.ictData?.historical_brackets) {
+    if (showHistoricalActive && this.ictData?.historical_brackets) {
       this.drawHistoricalBrackets(ctx, maxDrawW, maxY, this.ictData.historical_brackets);
     }
 
@@ -959,15 +959,33 @@ export class ChartDrawingManager {
     const step = candles.length >= 2 ? Math.max(60, lastTime - candles[candles.length - 2].time) : 300;
     const clampY = (y: number) => Math.max(4, Math.min(maxY + 12, y));
 
-    for (const b of payload.brackets) {
+    const placedX: Array<[number, number]> = [];
+    const maxVisible = 5;
+
+    // Walk newest-to-oldest so freshest setups win horizontal viewport space without overlap
+    for (let idx = payload.brackets.length - 1; idx >= 0; idx--) {
+      if (placedX.length >= maxVisible) break;
+      const b = payload.brackets[idx];
       const x1Raw = this.timeToX(b.entry_time);
       const x2Raw = b.outcome === 'OPEN' ? this.timeToX(lastTime + step * 8) : this.timeToX(b.exit_time);
       if (x1Raw === null || x2Raw === null) continue;
       if (x2Raw < 0 || x1Raw > maxDrawW) continue;
       const x1 = Math.max(0, x1Raw);
-      const right = Math.min(maxDrawW - 4, Math.max(x1 + 18, x2Raw));
+      const uncappedRight = Math.min(maxDrawW - 4, Math.max(x1 + 22, x2Raw));
+      const right = b.outcome === 'OPEN' ? uncappedRight : Math.min(uncappedRight, x1 + 130);
       const rw = right - x1;
       if (rw < 8) continue;
+
+      let overlaps = false;
+      for (const [px1, px2] of placedX) {
+        const ov = Math.min(right, px2) - Math.max(x1, px1);
+        if (ov > 0 && ov / Math.max(1, Math.min(rw, px2 - px1)) > 0.25) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (overlaps) continue;
+      placedX.push([x1, right]);
 
       const yEntry = this.priceToY(b.entry);
       const yStop = this.priceToY(b.stop);
@@ -1028,17 +1046,19 @@ export class ChartDrawingManager {
         }
       }
 
+      const shortModel =
+        b.model === 'Judas / Turtle Soup' ? 'Judas' : b.model === 'Venom (BPR)' ? 'Venom' : b.model === 'OTE 0.705' ? 'OTE' : b.model;
       let accent = '#3b82f6';
-      let badge = `${b.model} OPEN ${b.unrealized_r >= 0 ? '+' : ''}${b.unrealized_r.toFixed(1)}R`;
+      let badge = `${shortModel} OPEN`;
       if (b.outcome === 'WIN') {
         accent = '#10b981';
-        badge = `${b.model} +${b.hold_r.toFixed(1)}R`;
+        badge = `${shortModel} +${b.hold_r.toFixed(1)}R`;
       } else if (b.outcome === 'TP1_THEN_SL') {
         accent = '#f59e0b';
-        badge = `${b.model} TP1->BE (+0.5R)`;
+        badge = `${shortModel} +0.5R BE`;
       } else if (b.outcome === 'LOSS') {
         accent = '#ef4444';
-        badge = `${b.model} -1.0R`;
+        badge = `${shortModel} -1.0R`;
       }
 
       ctx.font = '600 9.5px Inter, system-ui, sans-serif';
