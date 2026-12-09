@@ -19,6 +19,7 @@ import {
   type IChartApi,
   type ISeriesApi,
   type ISeriesMarkersPluginApi,
+  type Logical,
   type LogicalRange,
   type SeriesMarker,
   type Time,
@@ -201,6 +202,7 @@ const OVERLAY_DEFS = [
   { id: 'donchian', label: 'Donchian' },
   { id: 'ict', label: 'ICT' },
   { id: 'pd_ote', label: 'P/D OTE' },
+  { id: 'sessions', label: 'Killzones' },
 ] as const;
 const PANE_DEFS: ReadonlyArray<{ id: SubPaneMode; label: string }> = [
   { id: 'rsi', label: 'RSI 14' },
@@ -235,6 +237,7 @@ const els = {
   quoteChange: document.getElementById('quote-change') as HTMLElement,
   fiveQBtn: document.getElementById('five-q-btn') as HTMLButtonElement,
   fiveQPanel: document.getElementById('five-q-panel') as HTMLElement,
+  focusBtn: document.getElementById('focus-btn') as HTMLButtonElement,
   fitBtn: document.getElementById('fit-btn') as HTMLButtonElement,
   attachBtn: document.getElementById('attach-btn') as HTMLButtonElement,
   askBtn: document.getElementById('ask-btn') as HTMLButtonElement,
@@ -249,6 +252,8 @@ const els = {
   sourceSelect: document.getElementById('source-select') as HTMLSelectElement,
   compareStrip: document.getElementById('compare-strip') as HTMLElement,
   noticeBar: document.getElementById('notice-bar') as HTMLElement,
+  noticeText: document.getElementById('notice-text') as HTMLElement,
+  noticeClose: document.getElementById('notice-close') as HTMLButtonElement,
   btStrip: document.getElementById('bt-strip') as HTMLElement,
   mainLegend: document.getElementById('main-legend') as HTMLElement,
   mainChartHost: document.getElementById('main-chart') as HTMLElement,
@@ -290,7 +295,7 @@ function chartPalette(theme: 'dark' | 'light') {
   return {
     bg: isLight ? '#ffffff' : '#111317',
     text: isLight ? '#4b5563' : '#9ea6b4',
-    grid: isLight ? 'rgba(0, 0, 0, 0.05)' : 'rgba(255, 255, 255, 0.05)',
+    grid: isLight ? 'rgba(0, 0, 0, 0.035)' : 'rgba(255, 255, 255, 0.035)',
     border: isLight ? '#dde2ea' : '#2a2f3a',
     crosshair: isLight ? 'rgba(20, 23, 28, 0.25)' : 'rgba(241, 243, 245, 0.25)',
   };
@@ -316,13 +321,15 @@ function buildChartOptions(theme: 'dark' | 'light', showTimeAxis: boolean) {
     },
     rightPriceScale: {
       borderColor: pal.border,
-      scaleMargins: { top: 0.08, bottom: 0.2 },
+      scaleMargins: { top: 0.1, bottom: 0.16 },
     },
     timeScale: {
       visible: showTimeAxis,
       borderColor: pal.border,
       timeVisible: true,
       secondsVisible: false,
+      rightOffset: 18,
+      barSpacing: 7,
     },
     localization: {
       priceFormatter: (price: number) => {
@@ -499,6 +506,21 @@ function toUtcData(pts: TimeValue[]) {
   return pts.map((pt) => ({ time: pt.time as UTCTimestamp, value: pt.value }));
 }
 
+function focusRecentBars(candles: CandleBar[]) {
+  if (!mainChart || candles.length === 0) return;
+  const n = candles.length;
+  const fromIdx = n > 130 ? n - 120 : -2;
+  const toIdx = n > 130 ? n + 18 : n + 16;
+  const range: LogicalRange = { from: fromIdx as Logical, to: toIdx as Logical };
+  try {
+    mainChart.timeScale().setVisibleLogicalRange(range);
+    subChart?.timeScale().setVisibleLogicalRange(range);
+  } catch {
+    mainChart.timeScale().fitContent();
+    subChart?.timeScale().fitContent();
+  }
+}
+
 function renderSubPane(payload: ChartPayload) {
   if (!subChart) return;
   clearSeriesList(subChart, subSeriesList);
@@ -654,7 +676,7 @@ function renderPayload(payload: ChartPayload) {
   els.quoteChange.className = `quote-change ${up ? 'up' : 'down'}`;
 
   if (payload.notes && payload.notes.length > 0) {
-    els.noticeBar.textContent = payload.notes.join(' ');
+    els.noticeText.textContent = payload.notes.join(' ');
     els.noticeBar.classList.remove('hidden');
   } else {
     els.noticeBar.classList.add('hidden');
@@ -701,12 +723,12 @@ function renderPayload(payload: ChartPayload) {
 
     const ov = payload.overlays || {};
     if (ov.ema20 && state.overlays.has('ema20')) {
-      const s = mainChart.addSeries(LineSeries, { color: '#4b8bff', lineWidth: 1, priceLineVisible: false });
+      const s = mainChart.addSeries(LineSeries, { color: 'rgba(75, 139, 255, 0.72)', lineWidth: 1, priceLineVisible: false });
       s.setData(toUtcData(ov.ema20));
       overlaySeriesList.push(s);
     }
     if (ov.ema50 && state.overlays.has('ema50')) {
-      const s = mainChart.addSeries(LineSeries, { color: '#f59e0b', lineWidth: 1, priceLineVisible: false });
+      const s = mainChart.addSeries(LineSeries, { color: 'rgba(245, 158, 11, 0.72)', lineWidth: 1, priceLineVisible: false });
       s.setData(toUtcData(ov.ema50));
       overlaySeriesList.push(s);
     }
@@ -755,8 +777,7 @@ function renderPayload(payload: ChartPayload) {
     }
 
     renderSubPane(payload);
-    mainChart.timeScale().fitContent();
-    subChart?.timeScale().fitContent();
+    focusRecentBars(payload.candles);
     updateMainLegend(payload.candles[payload.candles.length - 1]);
   }
 
@@ -764,9 +785,11 @@ function renderPayload(payload: ChartPayload) {
     payload.ict_structure ?? null,
     state.overlays.has('ict'),
     state.overlays.has('pd_ote'),
+    state.overlays.has('sessions'),
   );
   drawingManager.setAgentAnnotations(payload.agent_annotations ?? null);
   drawingManager.resize();
+  requestAnimationFrame(() => drawingManager.scheduleDraw());
   renderFiveQuestions(payload);
 
   renderControls();
@@ -788,9 +811,16 @@ function renderFiveQuestions(payload: ChartPayload | null) {
     ['4. What Could Happen Next?', fq.what_could_happen_next],
     ['5. Where Do We Stand?', fq.where_do_we_stand],
   ];
-  els.fiveQPanel.innerHTML = rows
-    .map(([q, a]) => `<div class="fq-row"><div class="fq-q">${q}</div><div class="fq-a">${a}</div></div>`)
-    .join('');
+  const header = `<div class="fq-head"><span>5-Question Desk Read</span><button id="fq-close-btn" class="fq-close" type="button" aria-label="Close 5Q">x</button></div>`;
+  els.fiveQPanel.innerHTML =
+    header +
+    rows
+      .map(([q, a]) => `<div class="fq-row"><div class="fq-q">${q}</div><div class="fq-a">${a}</div></div>`)
+      .join('');
+  document.getElementById('fq-close-btn')?.addEventListener('click', () => {
+    state.showFiveQ = false;
+    renderFiveQuestions(state.payload);
+  });
   els.fiveQPanel.classList.remove('hidden');
 }
 
@@ -1033,10 +1063,21 @@ els.sourceSelect.addEventListener('change', () => {
   void fetchChart({ source: els.sourceSelect.value });
 });
 
+els.focusBtn.addEventListener('click', () => {
+  if (state.payload) {
+    focusRecentBars(state.payload.candles);
+    drawingManager.scheduleDraw();
+  }
+});
+
 els.fitBtn.addEventListener('click', () => {
   mainChart?.timeScale().fitContent();
   subChart?.timeScale().fitContent();
   drawingManager.scheduleDraw();
+});
+
+els.noticeClose.addEventListener('click', () => {
+  els.noticeBar.classList.add('hidden');
 });
 
 els.fiveQBtn.addEventListener('click', () => {

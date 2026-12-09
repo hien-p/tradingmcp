@@ -109,11 +109,21 @@ export interface AgentFib {
   label?: string;
 }
 
+export interface IctSession {
+  name: string;
+  kind: 'ASIA' | 'LONDON' | 'NY';
+  t1: number;
+  t2: number;
+  high: number;
+  low: number;
+}
+
 export interface IctStructurePayload {
   swings: IctSwing[];
   levels: IctLevel[];
   zones: IctZone[];
   mss: IctMss[];
+  sessions?: IctSession[];
   dealing_range: DealingRange | null;
 }
 
@@ -220,6 +230,7 @@ export class ChartDrawingManager {
   private hidden = false;
   private showIct = true;
   private showPdOte = false;
+  private showSessions = false;
 
   private drawings: UserDrawing[] = [];
   private selectedId: string | null = null;
@@ -229,6 +240,8 @@ export class ChartDrawingManager {
 
   private ictData: IctStructurePayload | null = null;
   private agentData: AgentAnnotationsPayload | null = null;
+  private occupiedRects: Array<{ x: number; y: number; w: number; h: number }> = [];
+  private readonly RIGHT_GUTTER = 74;
   private rafId = 0;
 
   constructor(opts: DrawingManagerOptions) {
@@ -255,10 +268,11 @@ export class ChartDrawingManager {
     this.bindEvents();
   }
 
-  public setIctOverlay(ict: IctStructurePayload | null, showIct: boolean, showPdOte: boolean) {
+  public setIctOverlay(ict: IctStructurePayload | null, showIct: boolean, showPdOte: boolean, showSessions = false) {
     this.ictData = ict;
     this.showIct = showIct;
     this.showPdOte = showPdOte;
+    this.showSessions = showSessions;
     this.scheduleDraw();
   }
 
@@ -738,6 +752,39 @@ export class ChartDrawingManager {
     return null;
   }
 
+  private reserveLabelRect(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    minY: number,
+    maxY: number,
+    maxShift = 48,
+  ): { x: number; y: number } | null {
+    const margin = 3;
+    const shifts = [0, -16, 16, -32, 32, -48, 48].filter((s) => Math.abs(s) <= maxShift);
+    for (const dy of shifts) {
+      const cy = Math.max(minY, Math.min(maxY - h, y + dy));
+      let collides = false;
+      for (const r of this.occupiedRects) {
+        if (
+          x < r.x + r.w + margin &&
+          x + w + margin > r.x &&
+          cy < r.y + r.h + margin &&
+          cy + h + margin > r.y
+        ) {
+          collides = true;
+          break;
+        }
+      }
+      if (!collides) {
+        this.occupiedRects.push({ x, y: cy, w, h });
+        return { x, y: cy };
+      }
+    }
+    return null;
+  }
+
   private draw() {
     const dpr = window.devicePixelRatio || 1;
     const w = this.canvas.width / dpr;
@@ -745,165 +792,259 @@ export class ChartDrawingManager {
     const ctx = this.ctx;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
+    this.occupiedRects = [];
 
     if (this.hidden) return;
     if (!this.opts.getChart() || !this.opts.getSeries() || this.opts.getCandles().length === 0) return;
 
-    // 1. Dealing Range Premium/Discount & OTE
+    const maxDrawW = Math.max(40, w - this.RIGHT_GUTTER);
+    const maxY = Math.max(40, h - 18);
+
+    // 1. Background Layers (Killzones & Dealing Range shading)
+    if (this.showSessions && this.ictData?.sessions) {
+      this.drawSessions(ctx, maxDrawW, h, this.ictData.sessions);
+    }
     if (this.showPdOte && this.ictData?.dealing_range) {
-      this.drawDealingRange(ctx, w, this.ictData.dealing_range);
+      this.drawDealingRangeBg(ctx, maxDrawW, this.ictData.dealing_range);
     }
-
-    // 2. ICT Auto-Structure (Zones, Levels, MSS, Swings)
     if (this.showIct && this.ictData) {
-      for (const z of this.ictData.zones) this.drawZoneRect(ctx, w, z);
-      for (const lv of this.ictData.levels) this.drawLevelLine(ctx, w, lv);
-      for (const m of this.ictData.mss) this.drawMssLine(ctx, m);
-      this.drawSwings(ctx, this.ictData.swings);
+      for (const z of this.ictData.zones) this.drawZoneBox(ctx, maxDrawW, z);
+    }
+    if (this.agentData) {
+      for (const z of this.agentData.zones) this.drawZoneBox(ctx, maxDrawW, z);
     }
 
-    // 3. Agent-provided Annotations
+    // 2. High-Priority Agent Annotations (Trade R:R, Curved Callouts, Custom Levels, Fib)
     if (this.agentData) {
-      if (this.agentData.fib) this.drawFibBox(ctx, this.agentData.fib);
-      for (const z of this.agentData.zones) this.drawZoneRect(ctx, w, z);
-      for (const lv of this.agentData.levels) this.drawLevelLine(ctx, w, lv);
-      for (const pos of this.agentData.positions) this.drawAgentPosition(ctx, w, pos);
-      for (const co of this.agentData.callouts) this.drawCallout(ctx, co, w);
+      for (const pos of this.agentData.positions) this.drawAgentPosition(ctx, maxDrawW, maxY, pos);
+      for (const co of this.agentData.callouts) this.drawCallout(ctx, co, maxDrawW, maxY);
+      for (const lv of this.agentData.levels) this.drawLevelLine(ctx, maxDrawW, maxY, lv);
+      if (this.agentData.fib) this.drawFibBox(ctx, maxDrawW, maxY, this.agentData.fib);
+    }
+
+    // 3. Auto ICT Lines & Deferred Non-Colliding Labels
+    if (this.showPdOte && this.ictData?.dealing_range) {
+      this.drawDealingRangeLabels(ctx, maxDrawW, maxY, this.ictData.dealing_range);
+    }
+    if (this.showIct && this.ictData) {
+      for (const lv of this.ictData.levels) this.drawLevelLine(ctx, maxDrawW, maxY, lv);
+      for (const m of this.ictData.mss) this.drawMssLine(ctx, maxDrawW, maxY, m);
+      for (const z of this.ictData.zones) this.drawZoneLabel(ctx, maxDrawW, maxY, z);
+    }
+    if (this.agentData) {
+      for (const z of this.agentData.zones) this.drawZoneLabel(ctx, maxDrawW, maxY, z);
     }
 
     // 4. User Drawings + Active Draft Preview
     for (const d of this.drawings) {
-      this.drawUserItem(ctx, w, d, d.id === this.selectedId);
+      this.drawUserItem(ctx, maxDrawW, maxY, d, d.id === this.selectedId);
     }
     if (this.activeTool !== 'select' && this.draftPoints.length > 0) {
       const pts = this.hoverPoint && this.activeTool !== 'brush'
         ? [...this.draftPoints, this.hoverPoint]
         : [...this.draftPoints];
-      this.drawUserItem(ctx, w, { id: 'draft', tool: this.activeTool, points: pts }, false, true);
+      this.drawUserItem(ctx, maxDrawW, maxY, { id: 'draft', tool: this.activeTool, points: pts }, false, true);
     }
   }
 
-  private drawZoneRect(ctx: CanvasRenderingContext2D, w: number, z: IctZone) {
+  private drawSessions(ctx: CanvasRenderingContext2D, maxDrawW: number, h: number, sessions: IctSession[]) {
+    for (const s of sessions) {
+      const x1 = this.timeToX(s.t1);
+      const x2Raw = this.timeToX(s.t2);
+      const yTop = this.priceToY(s.high);
+      const yBot = this.priceToY(s.low);
+      if (x1 === null || x2Raw === null || yTop === null || yBot === null) continue;
+      if (x2Raw < 0 || x1 > maxDrawW) continue;
+      const left = Math.max(0, x1);
+      const right = Math.min(maxDrawW, Math.max(left + 12, x2Raw));
+      const rw = right - left;
+      const rh = Math.max(8, Math.min(h - 10, yBot) - yTop);
+      if (rw < 8) continue;
+
+      let fill = 'rgba(236, 72, 153, 0.06)';
+      let stroke = 'rgba(236, 72, 153, 0.42)';
+      let textCol = '#db2777';
+      if (s.kind === 'LONDON') {
+        fill = 'rgba(59, 130, 246, 0.06)';
+        stroke = 'rgba(59, 130, 246, 0.42)';
+        textCol = '#2563eb';
+      } else if (s.kind === 'NY') {
+        fill = 'rgba(245, 158, 11, 0.07)';
+        stroke = 'rgba(245, 158, 11, 0.45)';
+        textCol = '#d97706';
+      }
+      if (this.opts.getTheme() === 'dark') {
+        textCol = s.kind === 'LONDON' ? '#60a5fa' : s.kind === 'NY' ? '#fbbf24' : '#f472b6';
+      }
+
+      ctx.save();
+      ctx.fillStyle = fill;
+      ctx.fillRect(left, yTop, rw, rh);
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 2]);
+      ctx.strokeRect(left, yTop, rw, rh);
+      ctx.setLineDash([]);
+      if (rw >= 34) {
+        ctx.font = '600 9.5px Inter, system-ui, sans-serif';
+        ctx.fillStyle = textCol;
+        const tw = ctx.measureText(s.name).width;
+        const tx = Math.max(left + 2, Math.min(right - tw - 2, left + rw / 2 - tw / 2));
+        const pos = this.reserveLabelRect(tx, yTop - 13, tw + 4, 12, 18, h - 20, 16);
+        if (pos) ctx.fillText(s.name, pos.x, pos.y + 9);
+      }
+      ctx.restore();
+    }
+  }
+
+  private drawZoneBox(ctx: CanvasRenderingContext2D, maxDrawW: number, z: IctZone) {
     const x1 = this.timeToX(z.t1);
     const x2Raw = this.timeToX(z.t2);
     const yTop = this.priceToY(z.top);
     const yBot = this.priceToY(z.bottom);
     if (x1 === null || yTop === null || yBot === null) return;
-    const x2 = x2Raw !== null ? Math.max(x1 + 16, x2Raw) : w - 68;
-    const rectW = Math.max(12, Math.min(w - 64, x2) - x1);
+    const x2 = x2Raw !== null ? Math.max(x1 + 14, x2Raw) : maxDrawW;
+    const left = Math.max(0, x1);
+    const right = Math.min(maxDrawW, x2);
+    const rectW = right - left;
     const rectH = Math.max(2, yBot - yTop);
+    if (rectW < 6) return;
 
-    let fill = 'rgba(75, 139, 255, 0.14)';
-    let stroke = 'rgba(75, 139, 255, 0.55)';
+    let fill = 'rgba(75, 139, 255, 0.12)';
+    let midCol = 'rgba(75, 139, 255, 0.45)';
     if (z.color) {
       fill = z.color;
-      stroke = z.color;
+      midCol = z.color;
     } else if (z.kind === 'UNICORN') {
-      fill = 'rgba(168, 85, 247, 0.22)';
-      stroke = 'rgba(168, 85, 247, 0.78)';
+      fill = 'rgba(139, 92, 246, 0.16)';
+      midCol = 'rgba(139, 92, 246, 0.50)';
     } else if (z.kind === 'BPR') {
-      fill = 'rgba(236, 72, 153, 0.18)';
-      stroke = 'rgba(236, 72, 153, 0.72)';
+      fill = 'rgba(236, 72, 153, 0.14)';
+      midCol = 'rgba(236, 72, 153, 0.48)';
     } else if (z.kind === 'OB' || z.kind === 'BB') {
-      fill = z.direction === 'BULL' ? 'rgba(245, 158, 11, 0.16)' : 'rgba(239, 83, 80, 0.15)';
-      stroke = z.direction === 'BULL' ? 'rgba(245, 158, 11, 0.68)' : 'rgba(239, 83, 80, 0.65)';
+      fill = z.direction === 'BULL' ? 'rgba(245, 158, 11, 0.14)' : 'rgba(239, 83, 80, 0.13)';
+      midCol = z.direction === 'BULL' ? 'rgba(217, 119, 6, 0.48)' : 'rgba(220, 38, 38, 0.45)';
     } else if (z.direction === 'BULL') {
-      fill = 'rgba(38, 166, 154, 0.15)';
-      stroke = 'rgba(38, 166, 154, 0.55)';
+      fill = 'rgba(38, 166, 154, 0.13)';
+      midCol = 'rgba(13, 148, 136, 0.46)';
     } else if (z.direction === 'BEAR') {
-      fill = 'rgba(239, 83, 80, 0.14)';
-      stroke = 'rgba(239, 83, 80, 0.55)';
+      fill = 'rgba(239, 83, 80, 0.12)';
+      midCol = 'rgba(220, 38, 38, 0.44)';
     }
 
     ctx.save();
     ctx.fillStyle = fill;
-    ctx.fillRect(x1, yTop, rectW, rectH);
-    ctx.strokeStyle = stroke;
-    ctx.lineWidth = 1;
-    ctx.strokeRect(x1, yTop, rectW, rectH);
-
-    if (z.show_midline !== false && rectH >= 6) {
+    ctx.fillRect(left, yTop, rectW, rectH);
+    if (z.show_midline !== false && rectH >= 12) {
       const yMid = (yTop + yBot) / 2;
+      ctx.strokeStyle = midCol;
+      ctx.lineWidth = 0.85;
       ctx.setLineDash([4, 3]);
       ctx.beginPath();
-      ctx.moveTo(x1, yMid);
-      ctx.lineTo(x1 + rectW, yMid);
+      ctx.moveTo(left, yMid);
+      ctx.lineTo(left + rectW, yMid);
       ctx.stroke();
       ctx.setLineDash([]);
     }
-
-    ctx.font = '600 10px Inter, system-ui, sans-serif';
-    ctx.fillStyle = this.opts.getTheme() === 'light' ? '#1f2937' : '#e5e7eb';
-    ctx.fillText(z.label, x1 + 4, yTop + Math.min(11, Math.max(9, rectH - 2)));
     ctx.restore();
   }
 
-  private drawLevelLine(ctx: CanvasRenderingContext2D, w: number, lv: IctLevel) {
-    const y = this.priceToY(lv.price);
-    if (y === null) return;
-    const x1 = lv.t1 ? (this.timeToX(lv.t1) ?? 0) : 0;
-    const x2 = lv.t2 ? Math.min(w - 64, Math.max(x1 + 30, this.timeToX(lv.t2) ?? w - 64)) : w - 64;
+  private drawZoneLabel(ctx: CanvasRenderingContext2D, maxDrawW: number, maxY: number, z: IctZone) {
+    const x1 = this.timeToX(z.t1);
+    const x2Raw = this.timeToX(z.t2);
+    const yTop = this.priceToY(z.top);
+    const yBot = this.priceToY(z.bottom);
+    if (x1 === null || yTop === null || yBot === null) return;
+    const left = Math.max(0, x1);
+    const right = Math.min(maxDrawW, x2Raw !== null ? Math.max(left + 14, x2Raw) : maxDrawW);
+    const rectW = right - left;
+    const rectH = yBot - yTop;
+    if (rectH < 11 || rectW < 36) return;
 
+    const shortLabel = z.label.replace(' FVG', '').trim() || z.kind;
     ctx.save();
-    ctx.strokeStyle = lv.color || '#4b8bff';
-    ctx.lineWidth = 1.2;
-    if (lv.style === 'dashed') ctx.setLineDash([5, 4]);
-    ctx.beginPath();
-    ctx.moveTo(x1, y);
-    ctx.lineTo(x2, y);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    const label = `${lv.label} ${lv.price.toFixed(this.opts.getPrecision())}`;
-    ctx.font = '600 10px Inter, system-ui, sans-serif';
-    const tw = ctx.measureText(label).width;
-    const lx = Math.max(4, x2 - tw - 10);
-    ctx.fillStyle = lv.color || '#4b8bff';
-    ctx.fillRect(lx, y - 14, tw + 8, 13);
-    ctx.fillStyle = '#ffffff';
-    ctx.fillText(label, lx + 4, y - 4);
-    ctx.restore();
-  }
-
-  private drawMssLine(ctx: CanvasRenderingContext2D, m: IctMss) {
-    const x1 = this.timeToX(m.t1);
-    const x2 = this.timeToX(m.t2);
-    const y = this.priceToY(m.price);
-    if (x1 === null || x2 === null || y === null) return;
-
-    const color = m.direction === 'BULL' ? '#26a69a' : '#ef5350';
-    ctx.save();
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.moveTo(x1, y);
-    ctx.lineTo(Math.max(x1 + 18, x2), y);
-    ctx.stroke();
-    ctx.font = '700 10px Inter, system-ui, sans-serif';
-    ctx.fillStyle = color;
-    ctx.fillText(m.label, (x1 + x2) / 2 - 14, m.direction === 'BULL' ? y - 4 : y + 11);
-    ctx.restore();
-  }
-
-  private drawSwings(ctx: CanvasRenderingContext2D, swings: IctSwing[]) {
-    ctx.save();
-    ctx.font = '600 9px Inter, system-ui, sans-serif';
-    for (const s of swings) {
-      const x = this.timeToX(s.time);
-      const y = this.priceToY(s.price);
-      if (x === null || y === null) continue;
-      const isSh = s.kind === 'SH';
-      ctx.fillStyle = isSh ? '#ef5350' : '#26a69a';
-      ctx.beginPath();
-      ctx.arc(x, y + (isSh ? -4 : 4), 2.5, 0, Math.PI * 2);
-      ctx.fill();
+    ctx.font = '600 9.5px Inter, system-ui, sans-serif';
+    const tw = ctx.measureText(shortLabel).width;
+    const lx = Math.max(left + 4, right - tw - 6);
+    const ly = (yTop + yBot) / 2 - 6;
+    const slot = this.reserveLabelRect(lx, ly, tw + 4, 12, 20, maxY, 16);
+    if (slot) {
+      ctx.fillStyle = this.opts.getTheme() === 'light' ? 'rgba(31, 41, 55, 0.82)' : 'rgba(229, 231, 235, 0.82)';
+      ctx.fillText(shortLabel, slot.x + 2, slot.y + 9.5);
     }
     ctx.restore();
   }
 
-  private drawDealingRange(ctx: CanvasRenderingContext2D, w: number, dr: DealingRange) {
+  private drawLevelLine(ctx: CanvasRenderingContext2D, maxDrawW: number, maxY: number, lv: IctLevel) {
+    const y = this.priceToY(lv.price);
+    if (y === null || y < 12 || y > maxY) return;
+    const x1 = Math.max(0, lv.t1 ? (this.timeToX(lv.t1) ?? 0) : 0);
+    const x2 = lv.t2 ? Math.min(maxDrawW, Math.max(x1 + 30, this.timeToX(lv.t2) ?? maxDrawW)) : maxDrawW;
+    if (x2 <= x1 + 6) return;
+
+    const label = `${lv.label} ${lv.price.toFixed(this.opts.getPrecision())}`;
+    const col = lv.color || '#4b8bff';
+    ctx.save();
+    ctx.font = '600 10px Inter, system-ui, sans-serif';
+    const tw = ctx.measureText(label).width;
+    const lineEnd = Math.max(x1 + 12, x2 - tw - 10);
+
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.05;
+    if (lv.style === 'dashed') ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x1, y);
+    ctx.lineTo(lineEnd, y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const slot = this.reserveLabelRect(lineEnd + 4, y - 7, tw + 6, 13, 18, maxY, 32);
+    if (slot) {
+      ctx.fillStyle = this.opts.getTheme() === 'light' ? 'rgba(255, 255, 255, 0.88)' : 'rgba(17, 19, 23, 0.86)';
+      ctx.fillRect(slot.x, slot.y, tw + 4, 13);
+      ctx.fillStyle = col;
+      ctx.fillText(label, slot.x + 2, slot.y + 10);
+    }
+    ctx.restore();
+  }
+
+  private drawMssLine(ctx: CanvasRenderingContext2D, maxDrawW: number, maxY: number, m: IctMss) {
+    const x1Raw = this.timeToX(m.t1);
+    const x2Raw = this.timeToX(m.t2);
+    const y = this.priceToY(m.price);
+    if (x1Raw === null || x2Raw === null || y === null || y < 14 || y > maxY) return;
+    const x1 = Math.max(0, x1Raw);
+    const x2 = Math.min(maxDrawW, Math.max(x1 + 18, x2Raw));
+    if (x2 - x1 < 10 || x1 > maxDrawW) return;
+
+    const isBull = m.direction === 'BULL';
+    const color = isBull ? '#10b981' : '#ef4444';
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    // Short vertical swing notch + horizontal break line (GTrader style)
+    ctx.moveTo(x1, y + (isBull ? 4 : -4));
+    ctx.lineTo(x1, y);
+    ctx.lineTo(x2, y);
+    ctx.stroke();
+
+    const shortTag = m.label.replace('Bull ', '').replace('Bear ', '');
+    ctx.font = '700 9.5px Inter, system-ui, sans-serif';
+    const tw = ctx.measureText(shortTag).width;
+    const lx = (x1 + x2) / 2 - tw / 2;
+    const ly = isBull ? y - 13 : y + 3;
+    const slot = this.reserveLabelRect(lx, ly, tw + 4, 12, 18, maxY, 16);
+    if (slot) {
+      ctx.fillStyle = color;
+      ctx.fillText(shortTag, slot.x + 2, slot.y + 9.5);
+    }
+    ctx.restore();
+  }
+
+  private drawDealingRangeBg(ctx: CanvasRenderingContext2D, maxDrawW: number, dr: DealingRange) {
     const x1 = Math.max(0, this.timeToX(dr.t1) ?? 0);
-    const x2 = Math.min(w - 64, this.timeToX(dr.t2) ?? w - 64);
+    const x2 = Math.min(maxDrawW, this.timeToX(dr.t2) ?? maxDrawW);
     const yHi = this.priceToY(dr.high);
     const yLo = this.priceToY(dr.low);
     const yEq = this.priceToY(dr.equilibrium);
@@ -914,53 +1055,74 @@ export class ChartDrawingManager {
 
     const rw = Math.max(40, x2 - x1);
     ctx.save();
-    // Premium (top 50%)
-    ctx.fillStyle = 'rgba(239, 83, 80, 0.07)';
+    ctx.fillStyle = 'rgba(239, 83, 80, 0.045)';
     ctx.fillRect(x1, yHi, rw, yEq - yHi);
-    // Discount (bottom 50%)
-    ctx.fillStyle = 'rgba(38, 166, 154, 0.07)';
+    ctx.fillStyle = 'rgba(38, 166, 154, 0.045)';
     ctx.fillRect(x1, yEq, rw, yLo - yEq);
 
-    // OTE 0.62..0.79 band
     if (y62 !== null && y79 !== null) {
       const topOte = Math.min(y62, y79);
       const hOte = Math.max(2, Math.abs(y79 - y62));
-      ctx.fillStyle = 'rgba(226, 164, 59, 0.16)';
+      ctx.fillStyle = 'rgba(226, 164, 59, 0.10)';
       ctx.fillRect(x1, topOte, rw, hOte);
     }
 
-    ctx.font = '600 10px Inter, system-ui, sans-serif';
+    ctx.lineWidth = 0.85;
     ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = '#94a3b8';
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
     ctx.beginPath();
     ctx.moveTo(x1, yEq);
     ctx.lineTo(x1 + rw, yEq);
     ctx.stroke();
-    ctx.fillStyle = '#94a3b8';
-    ctx.fillText(`Eq 50% (${dr.equilibrium.toFixed(this.opts.getPrecision())})`, x1 + 6, yEq - 4);
 
     if (y705 !== null) {
-      ctx.strokeStyle = '#e2a43b';
+      ctx.strokeStyle = 'rgba(226, 164, 59, 0.65)';
       ctx.beginPath();
       ctx.moveTo(x1, y705);
       ctx.lineTo(x1 + rw, y705);
       ctx.stroke();
-      ctx.fillStyle = '#e2a43b';
-      ctx.fillText(`OTE 0.705 (${dr.ote_705.toFixed(this.opts.getPrecision())})`, x1 + 6, y705 - 4);
     }
     ctx.setLineDash([]);
     ctx.restore();
   }
 
-  private drawFibBox(ctx: CanvasRenderingContext2D, fib: AgentFib) {
+  private drawDealingRangeLabels(ctx: CanvasRenderingContext2D, maxDrawW: number, maxY: number, dr: DealingRange) {
+    const x2 = Math.min(maxDrawW, this.timeToX(dr.t2) ?? maxDrawW);
+    const yEq = this.priceToY(dr.equilibrium);
+    const y705 = this.priceToY(dr.ote_705);
+    const prec = this.opts.getPrecision();
+    ctx.save();
+    ctx.font = '600 9.5px Inter, system-ui, sans-serif';
+    if (yEq !== null && yEq > 16 && yEq < maxY) {
+      const eqTxt = `Eq 50% ${dr.equilibrium.toFixed(prec)}`;
+      const tw = ctx.measureText(eqTxt).width;
+      const slot = this.reserveLabelRect(Math.max(8, x2 - tw - 6), yEq - 13, tw + 4, 12, 18, maxY, 16);
+      if (slot) {
+        ctx.fillStyle = this.opts.getTheme() === 'light' ? '#64748b' : '#94a3b8';
+        ctx.fillText(eqTxt, slot.x + 2, slot.y + 9.5);
+      }
+    }
+    if (y705 !== null && y705 > 16 && y705 < maxY) {
+      const oteTxt = `OTE 0.705 ${dr.ote_705.toFixed(prec)}`;
+      const tw = ctx.measureText(oteTxt).width;
+      const slot = this.reserveLabelRect(Math.max(8, x2 - tw - 6), y705 - 13, tw + 4, 12, 18, maxY, 16);
+      if (slot) {
+        ctx.fillStyle = '#d97706';
+        ctx.fillText(oteTxt, slot.x + 2, slot.y + 9.5);
+      }
+    }
+    ctx.restore();
+  }
+
+  private drawFibBox(ctx: CanvasRenderingContext2D, maxDrawW: number, maxY: number, fib: AgentFib) {
     const x1 = this.timeToX(fib.t1);
     const x2 = this.timeToX(fib.t2);
     const yHi = this.priceToY(fib.high);
     const yLo = this.priceToY(fib.low);
     if (x1 === null || x2 === null || yHi === null || yLo === null) return;
     const span = fib.high - fib.low;
-    const left = Math.min(x1, x2);
-    const rw = Math.max(40, Math.abs(x2 - x1));
+    const left = Math.max(0, Math.min(x1, x2));
+    const rw = Math.min(maxDrawW - left, Math.max(40, Math.abs(x2 - x1)));
     const levels = [
       { ratio: 0, label: '0' },
       { ratio: 0.5, label: '0.5 Eq' },
@@ -970,29 +1132,39 @@ export class ChartDrawingManager {
       { ratio: 1, label: '1.0' },
     ];
     ctx.save();
-    ctx.font = '600 10px Inter, system-ui, sans-serif';
+    ctx.font = '600 9.5px Inter, system-ui, sans-serif';
     for (const lv of levels) {
       const price = fib.direction === 'BULL' ? fib.high - lv.ratio * span : fib.low + lv.ratio * span;
       const y = this.priceToY(price);
-      if (y === null) continue;
-      ctx.strokeStyle = lv.ratio >= 0.62 && lv.ratio <= 0.79 ? '#e2a43b' : '#94a3b8';
+      if (y === null || y < 14 || y > maxY) continue;
+      const col = lv.ratio >= 0.62 && lv.ratio <= 0.79 ? '#d97706' : '#94a3b8';
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 0.85;
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
       ctx.moveTo(left, y);
       ctx.lineTo(left + rw, y);
       ctx.stroke();
-      ctx.fillStyle = ctx.strokeStyle;
-      ctx.fillText(`${lv.label} (${price.toFixed(this.opts.getPrecision())})`, left + rw + 4, y + 3);
+      const txt = `${lv.label} (${price.toFixed(this.opts.getPrecision())})`;
+      const tw = ctx.measureText(txt).width;
+      const tx = Math.min(maxDrawW - tw - 4, left + rw + 4);
+      const slot = this.reserveLabelRect(tx, y - 6, tw + 4, 12, 18, maxY, 16);
+      if (slot) {
+        ctx.fillStyle = col;
+        ctx.fillText(txt, slot.x + 2, slot.y + 9.5);
+      }
     }
     ctx.setLineDash([]);
     ctx.restore();
   }
 
-  private drawAgentPosition(ctx: CanvasRenderingContext2D, w: number, pos: AgentPosition) {
-    const x1 = this.timeToX(pos.t1);
-    if (x1 === null) return;
-    const x2 = pos.t2 ? (this.timeToX(pos.t2) ?? x1 + 120) : Math.min(w - 72, x1 + 120);
-    const rw = Math.max(36, x2 - x1);
+  private drawAgentPosition(ctx: CanvasRenderingContext2D, maxDrawW: number, maxY: number, pos: AgentPosition) {
+    const x1Raw = this.timeToX(pos.t1);
+    if (x1Raw === null) return;
+    const x1 = Math.max(0, x1Raw);
+    const x2Raw = pos.t2 ? (this.timeToX(pos.t2) ?? x1 + 96) : Math.min(maxDrawW - 8, x1 + 96);
+    const right = Math.min(maxDrawW - 4, Math.max(x1 + 32, x2Raw));
+    const rw = right - x1;
     const yEntry = this.priceToY(pos.entry);
     const yStop = this.priceToY(pos.stop);
     const tpMain = pos.tp3 ?? pos.tp2 ?? pos.tp1 ?? (pos.side === 'LONG' ? pos.entry + 2 * Math.abs(pos.entry - pos.stop) : pos.entry - 2 * Math.abs(pos.entry - pos.stop));
@@ -1005,79 +1177,110 @@ export class ChartDrawingManager {
     const rr = risk > 0 ? reward / risk : 2.0;
 
     ctx.save();
-    // Profit box
-    ctx.fillStyle = 'rgba(38, 166, 154, 0.22)';
+    // Clean borderless TradingView-style Profit & Stop boxes
+    ctx.fillStyle = 'rgba(38, 166, 154, 0.24)';
     ctx.fillRect(x1, Math.min(yEntry, yTp), rw, Math.abs(yTp - yEntry));
-    ctx.strokeStyle = '#26a69a';
-    ctx.strokeRect(x1, Math.min(yEntry, yTp), rw, Math.abs(yTp - yEntry));
-
-    // Stop box
-    ctx.fillStyle = 'rgba(239, 83, 80, 0.22)';
+    ctx.fillStyle = 'rgba(239, 83, 80, 0.18)';
     ctx.fillRect(x1, Math.min(yEntry, yStop), rw, Math.abs(yStop - yEntry));
-    ctx.strokeStyle = '#ef5350';
-    ctx.strokeRect(x1, Math.min(yEntry, yStop), rw, Math.abs(yStop - yEntry));
 
-    const labelX = x1 + rw + 125 > w - 68 ? Math.max(6, x1 - 4) : x1 + rw + 4;
-    const alignLeft = x1 + rw + 125 > w - 68;
+    // Entry divider + subtle diagonal target projection (like GTrader Position tool)
+    ctx.strokeStyle = 'rgba(100, 116, 139, 0.7)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x1, yEntry);
+    ctx.lineTo(x1 + rw, yEntry);
+    ctx.stroke();
 
-    // Optional intermediate TP1 / TP2 lines
+    ctx.strokeStyle = 'rgba(100, 116, 139, 0.42)';
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x1, yEntry);
+    ctx.lineTo(x1 + rw, yTp);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.font = '600 10px Inter, system-ui, sans-serif';
+    const placeTag = (yRef: number, txt: string, accent: string) => {
+      const tw = ctx.measureText(txt).width;
+      const pw = tw + 10;
+      const placeRight = x1 + rw + pw + 8 <= maxDrawW;
+      const rawX = placeRight ? x1 + rw + 4 : Math.max(6, x1 - pw - 4);
+      const slot = this.reserveLabelRect(rawX, yRef - 8, pw, 16, 18, maxY, 32);
+      if (slot) {
+        this.drawCompactTag(ctx, slot.x, slot.y + 8, txt, accent);
+      }
+    };
+
     for (const [tag, tpVal] of [['TP1', pos.tp1], ['TP2', pos.tp2]] as const) {
-      if (tpVal == null) continue;
+      if (tpVal == null || Math.abs(tpVal - tpMain) < 1e-6) continue;
       const yMid = this.priceToY(tpVal);
       if (yMid === null) continue;
-      ctx.strokeStyle = '#26a69a';
+      ctx.strokeStyle = 'rgba(38, 166, 154, 0.6)';
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
       ctx.moveTo(x1, yMid);
       ctx.lineTo(x1 + rw, yMid);
       ctx.stroke();
       ctx.setLineDash([]);
-      const txt = `${tag} ${tpVal.toFixed(prec)}`;
-      const px = alignLeft ? Math.max(6, labelX - ctx.measureText(txt).width - 12) : labelX;
-      this.drawPricePill(ctx, px, yMid, txt, '#26a69a');
+      placeTag(yMid, `${tag} ${tpVal.toFixed(prec)}`, '#10b981');
     }
 
-    const entryTxt = `${pos.label || pos.side} ${pos.entry.toFixed(prec)} (1:${rr.toFixed(1)})`;
-    const stopTxt = `SL ${pos.stop.toFixed(prec)}`;
-    const tpTxt = `TP ${tpMain.toFixed(prec)}`;
-    this.drawPricePill(ctx, alignLeft ? Math.max(6, labelX - ctx.measureText(entryTxt).width - 12) : labelX, yEntry, entryTxt, '#4b8bff');
-    this.drawPricePill(ctx, alignLeft ? Math.max(6, labelX - ctx.measureText(stopTxt).width - 12) : labelX, yStop, stopTxt, '#ef5350');
-    this.drawPricePill(ctx, alignLeft ? Math.max(6, labelX - ctx.measureText(tpTxt).width - 12) : labelX, yTp, tpTxt, '#26a69a');
+    placeTag(yTp, `TP ${tpMain.toFixed(prec)}`, '#10b981');
+    placeTag(yEntry, `${pos.label || pos.side} ${pos.entry.toFixed(prec)} · 1:${rr.toFixed(1)}`, '#3b82f6');
+    placeTag(yStop, `SL ${pos.stop.toFixed(prec)}`, '#ef4444');
     ctx.restore();
   }
 
-  private drawCallout(ctx: CanvasRenderingContext2D, co: AgentCallout, maxW: number) {
+  private drawCallout(ctx: CanvasRenderingContext2D, co: AgentCallout, maxDrawW: number, maxY: number) {
     const x = this.timeToX(co.time);
     const y = this.priceToY(co.price);
     if (x === null || y === null) return;
-    const color = co.color || '#4b8bff';
+    const isLight = this.opts.getTheme() === 'light';
+    const accent = co.color || (isLight ? '#475569' : '#94a3b8');
+
     ctx.save();
+    ctx.font = '500 10.5px Inter, system-ui, sans-serif';
+    const tw = ctx.measureText(co.text).width;
+    const bw = tw + 12;
+    const bh = 18;
+    const rawX = Math.max(8, Math.min(maxDrawW - bw - 6, x - bw / 2));
+    const slot = this.reserveLabelRect(rawX, Math.max(20, y - 18), bw, bh, 18, maxY, 48);
+    if (!slot) {
+      ctx.restore();
+      return;
+    }
+
     if (co.target_time != null && co.target_price != null) {
       const tx = this.timeToX(co.target_time);
       const ty = this.priceToY(co.target_price);
       if (tx !== null && ty !== null) {
-        this.drawArrowSegment(ctx, x, y, tx, ty, color, 1.5);
+        const ax = Math.max(slot.x + 6, Math.min(slot.x + bw - 6, tx));
+        const ay = ty >= slot.y + bh / 2 ? slot.y + bh : slot.y;
+        this.drawCurvedArrow(ctx, ax, ay, Math.min(maxDrawW, tx), ty, accent, 1.25);
       }
     }
-    ctx.font = '600 11px Inter, system-ui, sans-serif';
-    const tw = ctx.measureText(co.text).width;
-    const bx = Math.max(6, Math.min(maxW - tw - 82, x - 6));
-    const by = Math.max(6, y - 16);
-    ctx.fillStyle = this.opts.getTheme() === 'light' ? 'rgba(255,255,255,0.94)' : 'rgba(20,24,31,0.92)';
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 1.2;
+
+    ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(17, 19, 23, 0.88)';
+    ctx.strokeStyle = isLight ? 'rgba(148, 163, 184, 0.55)' : 'rgba(148, 163, 184, 0.40)';
+    ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.roundRect(bx, by, tw + 12, 18, 4);
+    ctx.roundRect(slot.x, slot.y, bw, bh, 4);
     ctx.fill();
     ctx.stroke();
-    ctx.fillStyle = this.opts.getTheme() === 'light' ? '#111827' : '#f3f4f6';
-    ctx.fillText(co.text, bx + 6, by + 13);
+
+    // Subtle colored left accent bar
+    ctx.fillStyle = accent;
+    ctx.fillRect(slot.x, slot.y + 3, 2.5, bh - 6);
+
+    ctx.fillStyle = isLight ? '#1e293b' : '#f1f5f9';
+    ctx.fillText(co.text, slot.x + 7, slot.y + 12.5);
     ctx.restore();
   }
 
   private drawUserItem(
     ctx: CanvasRenderingContext2D,
-    w: number,
+    maxDrawW: number,
+    maxY: number,
     d: UserDrawing,
     selected: boolean,
     isDraft = false,
@@ -1094,9 +1297,9 @@ export class ChartDrawingManager {
         ctx.lineWidth = selected ? 2 : 1.5;
         ctx.beginPath();
         ctx.moveTo(0, y);
-        ctx.lineTo(w - 64, y);
+        ctx.lineTo(maxDrawW, y);
         ctx.stroke();
-        this.drawPricePill(ctx, w - 135, y, d.points[0].price.toFixed(prec), baseColor);
+        this.drawCompactTag(ctx, maxDrawW - 64, y, d.points[0].price.toFixed(prec), baseColor);
       }
     } else if (d.tool === 'line' && d.points.length >= 2) {
       const x1 = this.timeToX(d.points[0].time);
@@ -1119,7 +1322,7 @@ export class ChartDrawingManager {
       const x2 = this.timeToX(d.points[1].time);
       const y2 = this.priceToY(d.points[1].price);
       if (x1 !== null && y1 !== null && x2 !== null && y2 !== null) {
-        this.drawArrowSegment(ctx, x1, y1, x2, y2, baseColor, selected ? 2.2 : 1.8);
+        this.drawCurvedArrow(ctx, x1, y1, x2, y2, baseColor, selected ? 2.1 : 1.6);
       }
     } else if (d.tool === 'zone' && d.points.length >= 2) {
       const x1 = this.timeToX(d.points[0].time);
@@ -1145,7 +1348,7 @@ export class ChartDrawingManager {
       }
     } else if ((d.tool === 'long' || d.tool === 'short') && d.points.length >= 2) {
       const box = this.computeRrBox(d.tool, d.points[0], d.points[1]);
-      this.drawAgentPosition(ctx, w, {
+      this.drawAgentPosition(ctx, maxDrawW, maxY, {
         side: d.tool === 'long' ? 'LONG' : 'SHORT',
         t1: Math.min(d.points[0].time, d.points[1].time),
         t2: Math.max(d.points[0].time, d.points[1].time),
@@ -1158,7 +1361,7 @@ export class ChartDrawingManager {
       const hi = Math.max(d.points[0].price, d.points[1].price);
       const lo = Math.min(d.points[0].price, d.points[1].price);
       const dir = d.points[0].price <= d.points[1].price ? 'BULL' : 'BEAR';
-      this.drawFibBox(ctx, {
+      this.drawFibBox(ctx, maxDrawW, maxY, {
         t1: d.points[0].time,
         t2: d.points[1].time,
         high: hi,
@@ -1185,12 +1388,17 @@ export class ChartDrawingManager {
       }
       ctx.stroke();
     } else if (d.tool === 'text' && d.points[0] && d.text) {
-      this.drawCallout(ctx, {
-        time: d.points[0].time,
-        price: d.points[0].price,
-        text: d.text,
-        color: baseColor,
-      }, w);
+      this.drawCallout(
+        ctx,
+        {
+          time: d.points[0].time,
+          price: d.points[0].price,
+          text: d.text,
+          color: baseColor,
+        },
+        maxDrawW,
+        maxY,
+      );
     } else if (d.tool === 'measure' && d.points.length >= 2) {
       const p1 = d.points[0];
       const p2 = d.points[1];
@@ -1212,7 +1420,7 @@ export class ChartDrawingManager {
         const dp = p2.price - p1.price;
         const pct = p1.price ? (dp / p1.price) * 100 : 0;
         const label = `${dp >= 0 ? '+' : ''}${dp.toFixed(prec)} (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`;
-        this.drawPricePill(ctx, left + rw / 2 - 48, top + rh / 2, label, col);
+        this.drawCompactTag(ctx, left + rw / 2 - 48, top + rh / 2, label, col);
       }
     }
 
@@ -1229,7 +1437,7 @@ export class ChartDrawingManager {
     ctx.stroke();
   }
 
-  private drawArrowSegment(
+  private drawCurvedArrow(
     ctx: CanvasRenderingContext2D,
     x1: number,
     y1: number,
@@ -1238,32 +1446,47 @@ export class ChartDrawingManager {
     color: string,
     width: number,
   ) {
-    const angle = Math.atan2(y2 - y1, x2 - x1);
-    const headLen = 9;
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 4) return;
+    // Slight perpendicular curve reminiscent of handwritten chart callout arrows
+    const curveOffset = Math.min(28, dist * 0.22) * (dx >= 0 ? -1 : 1);
+    const nx = -dy / dist;
+    const ny = dx / dist;
+    const cx = (x1 + x2) / 2 + nx * curveOffset;
+    const cy = (y1 + y2) / 2 + ny * curveOffset;
+
     ctx.strokeStyle = color;
-    ctx.fillStyle = color;
     ctx.lineWidth = width;
+    ctx.lineCap = 'round';
     ctx.beginPath();
     ctx.moveTo(x1, y1);
-    ctx.lineTo(x2, y2);
+    ctx.quadraticCurveTo(cx, cy, x2, y2);
     ctx.stroke();
 
+    // Open V-chevron tip aligned with tangent at t=1
+    const angle = Math.atan2(y2 - cy, x2 - cx);
+    const headLen = 7.5;
     ctx.beginPath();
-    ctx.moveTo(x2, y2);
-    ctx.lineTo(x2 - headLen * Math.cos(angle - Math.PI / 6), y2 - headLen * Math.sin(angle - Math.PI / 6));
+    ctx.moveTo(x2 - headLen * Math.cos(angle - Math.PI / 6), y2 - headLen * Math.sin(angle - Math.PI / 6));
+    ctx.lineTo(x2, y2);
     ctx.lineTo(x2 - headLen * Math.cos(angle + Math.PI / 6), y2 - headLen * Math.sin(angle + Math.PI / 6));
-    ctx.closePath();
-    ctx.fill();
+    ctx.stroke();
   }
 
-  private drawPricePill(ctx: CanvasRenderingContext2D, x: number, y: number, text: string, bg: string) {
+  private drawCompactTag(ctx: CanvasRenderingContext2D, x: number, y: number, text: string, accent: string) {
+    const isLight = this.opts.getTheme() === 'light';
     ctx.font = '600 10px Inter, system-ui, sans-serif';
     const tw = ctx.measureText(text).width;
-    ctx.fillStyle = bg;
+    ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(17, 19, 23, 0.88)';
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.roundRect(x, y - 8, tw + 10, 16, 3);
     ctx.fill();
-    ctx.fillStyle = '#ffffff';
+    ctx.stroke();
+    ctx.fillStyle = isLight ? '#111827' : '#f3f4f6';
     ctx.fillText(text, x + 5, y + 3.5);
   }
 }

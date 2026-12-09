@@ -66,9 +66,51 @@ def test_detect_ict_structure_extracts_swings_fvg_mss_pdh_and_five_q():
     assert "PDH" in lvl_labels
     assert "PDL" in lvl_labels
 
+    assert len(res["zones"]) <= 4
     zone_kinds = {z["kind"] for z in res["zones"]}
     assert "FVG" in zone_kinds or "iFVG" in zone_kinds
     assert len(res["mss"]) >= 1
+    assert "sessions" in res
+    assert isinstance(res["sessions"], list)
+
+
+def test_detect_ict_structure_prunes_overlaps_and_extracts_killzone_sessions():
+    # Generate 5m bars spanning Asia (19-00 EST), London (02-05 EST), and NY AM (08-11 EST)
+    # Using EST = UTC-5 in December 2026: 00:00 UTC = 19:00 EST (Asia), 07:00 UTC = 02:00 EST (London), 13:00 UTC = 08:00 EST (NY)
+    start_ts = int(datetime(2026, 12, 8, 23, 50, tzinfo=timezone.utc).timestamp())
+    bars = []
+    price = 3750.0
+    for i in range(180):  # 15 hours of 5m bars -> covers Asia, London, and early NY AM
+        step = (i % 7 - 3) * 0.6 + (0.2 if i % 11 == 0 else -0.05)
+        o = price
+        c = round(o + step, 2)
+        h = round(max(o, c) + (2.5 if i % 9 == 0 else 0.7), 2)
+        l = round(min(o, c) - (2.3 if i % 10 == 0 else 0.6), 2)
+        bars.append({"time": start_ts + i * 300, "open": o, "high": h, "low": l, "close": c, "volume": 100.0})
+        price = c
+
+    res = detect_ict_structure(bars, precision=2, interval="5m")
+    assert len(res["zones"]) <= 4
+    assert len(res["mss"]) <= 2
+    session_kinds = {s["kind"] for s in res["sessions"]}
+    assert {"ASIA", "LONDON", "NY"}.issubset(session_kinds)
+
+    # Verify non-overlap invariant (at most 45% vertical overlap among kept zones)
+    zones = res["zones"]
+    for a_i in range(len(zones)):
+        for b_i in range(a_i + 1, len(zones)):
+            za, zb = zones[a_i], zones[b_i]
+            ov = min(za["top"], zb["top"]) - max(za["bottom"], zb["bottom"])
+            min_h = max(1e-9, min(za["top"] - za["bottom"], zb["top"] - zb["bottom"]))
+            assert (ov / min_h) < 0.45
+
+    # Verify BSL/SSL stay strictly separated from last close
+    last_close = bars[-1]["close"]
+    for lv in res["levels"]:
+        if lv["label"] == "BSL":
+            assert lv["price"] > last_close
+        elif lv["label"] == "SSL":
+            assert lv["price"] < last_close
 
     dr = res["dealing_range"]
     assert dr is not None

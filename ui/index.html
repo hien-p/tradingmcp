@@ -33,7 +33,8 @@
 
           <div class="action-group">
             <button id="five-q-btn" class="btn btn-ghost" type="button" title="Toggle 5-Question Desk Read">5Q</button>
-            <button id="fit-btn" class="btn btn-ghost" type="button" title="Fit chart">Fit</button>
+            <button id="focus-btn" class="btn btn-ghost" type="button" title="Focus recent 120 candles">Recent</button>
+            <button id="fit-btn" class="btn btn-ghost" type="button" title="Fit entire history">Fit</button>
             <button id="attach-btn" class="btn btn-ghost hidden" type="button" title="Attach chart context to next message">Attach</button>
             <button id="ask-btn" class="btn btn-ghost hidden" type="button" title="Ask Antigravity to analyze this chart">Analyze</button>
           </div>
@@ -86,7 +87,7 @@
         </div>
 
         <div id="compare-strip" class="compare-strip hidden" aria-label="Cross-source price comparison"></div>
-        <div id="notice-bar" class="notice-bar hidden"></div>
+        <div id="notice-bar" class="notice-bar hidden"><span id="notice-text"></span><button id="notice-close" class="notice-close" type="button" aria-label="Dismiss notice">x</button></div>
         <div id="bt-strip" class="bt-strip hidden"></div>
       </header>
 

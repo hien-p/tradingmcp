@@ -77,6 +77,7 @@ VALID_INDICATORS = (
     "smart_money",
     "ict",
     "pd_ote",
+    "sessions",
 )
 DEFAULT_INDICATORS = ("ema20", "ema50", "volume", "rsi", "ict")
 DEFAULT_WATCHLIST = ["BTC-USD", "XAUUSD", "ETH-USD", "EURUSD=X", "NVDA", "AAPL", "SPY"]
@@ -743,7 +744,7 @@ def get_chart_data(
 
     full_ict = detect_ict_structure(all_candles, precision=precision, interval=eff_interval)
     five_questions = full_ict.get("five_questions")
-    ict_payload = full_ict if ("ict" in active_indicators or "pd_ote" in active_indicators) else None
+    ict_payload = full_ict if any(k in active_indicators for k in ("ict", "pd_ote", "sessions")) else None
     agent_annotations = normalize_annotations(annotations)
 
     return {
@@ -825,14 +826,23 @@ async def get_watchlist_quotes(symbols: Optional[list[str]] = None) -> dict[str,
     async def _one(raw_sym: str) -> dict[str, Any]:
         metal = resolve_spot_metal_spec(raw_sym)
         if metal is not None:
-            sq = await asyncio.to_thread(fetch_swissquote_spot, metal.swissquote_pair, metal.precision) if metal.swissquote_pair else None
+            mt5_q = read_optional_mt5_spot(metal.pair_key)
+            sq = await asyncio.to_thread(fetch_swissquote_spot, metal.swissquote_pair, metal.precision) if (mt5_q is None and metal.swissquote_pair) else None
             hl_daily = await asyncio.to_thread(fetch_hyperliquid_candles, metal.hl_coin, "1d", "5d", metal.precision)
-            price = sq["mid"] if sq else (hl_daily["candles"][-1]["close"] if hl_daily and hl_daily["candles"] else None)
+            price = (
+                mt5_q["mid"]
+                if mt5_q is not None
+                else (sq["mid"] if sq else (hl_daily["candles"][-1]["close"] if hl_daily and hl_daily["candles"] else None))
+            )
             chg_pct = None
             if hl_daily and len(hl_daily["candles"]) >= 2 and price is not None:
                 prev_c = hl_daily["candles"][-2]["close"]
-                if prev_c:
+                if prev_c and abs(price - prev_c) / prev_c < 0.2:
                     chg_pct = round((price - prev_c) / prev_c * 100.0, 2)
+            if chg_pct is None and price is not None:
+                yf_q = await get_price_async(normalize_yahoo_symbol(raw_sym))
+                if yf_q.get("change_pct") is not None:
+                    chg_pct = float(yf_q["change_pct"])
             if price is not None:
                 return {
                     "display_symbol": raw_sym,
@@ -845,7 +855,9 @@ async def get_watchlist_quotes(symbols: Optional[list[str]] = None) -> dict[str,
         fx_sq = resolve_swissquote_fx_pair(raw_sym)
         if fx_sq is not None:
             sq_pair, sq_prec = fx_sq
-            sq = await asyncio.to_thread(fetch_swissquote_spot, sq_pair, sq_prec)
+            mt5_key = raw_sym.replace("=X", "").replace("/", "")
+            mt5_q = read_optional_mt5_spot(mt5_key)
+            sq = mt5_q or await asyncio.to_thread(fetch_swissquote_spot, sq_pair, sq_prec)
             yf = await get_price_async(normalize_yahoo_symbol(raw_sym))
             if sq is not None:
                 prev_c = yf.get("previous_close")
