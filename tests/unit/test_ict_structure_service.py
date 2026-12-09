@@ -73,6 +73,15 @@ def test_detect_ict_structure_extracts_swings_fvg_mss_pdh_and_five_q():
     assert "sessions" in res
     assert isinstance(res["sessions"], list)
 
+    dr = res["dealing_range"]
+    assert dr is not None
+    assert dr["equilibrium"] == round((dr["high"] + dr["low"]) / 2.0, 2)
+    assert dr["low"] <= dr["ote_705"] <= dr["high"]
+
+    fq = res["five_questions"]
+    for key in ("what_just_happened", "whos_in_control", "what_levels_matter", "what_could_happen_next", "where_do_we_stand"):
+        assert fq[key] and isinstance(fq[key], str)
+
 
 def test_detect_ict_structure_prunes_overlaps_and_extracts_killzone_sessions():
     # Generate 5m bars spanning Asia (19-00 EST), London (02-05 EST), and NY AM (08-11 EST)
@@ -112,14 +121,39 @@ def test_detect_ict_structure_prunes_overlaps_and_extracts_killzone_sessions():
         elif lv["label"] == "SSL":
             assert lv["price"] < last_close
 
-    dr = res["dealing_range"]
-    assert dr is not None
-    assert dr["equilibrium"] == round((dr["high"] + dr["low"]) / 2.0, 2)
-    assert dr["low"] <= dr["ote_705"] <= dr["high"]
 
-    fq = res["five_questions"]
-    for key in ("what_just_happened", "whos_in_control", "what_levels_matter", "what_could_happen_next", "where_do_we_stand"):
-        assert fq[key] and isinstance(fq[key], str)
+def test_detect_auto_setup_concept_generates_valid_long_and_short_plans():
+    long_res = detect_ict_structure(_ict_sample_candles(), precision=2, interval="15m")
+    auto_l = long_res.get("auto_setup")
+    assert auto_l is not None
+    assert auto_l["side"] == "LONG"
+    pos_l = auto_l["position"]
+    assert pos_l["stop"] < pos_l["entry"] < pos_l["tp1"] < pos_l["tp2"]
+    assert round(abs(pos_l["tp2"] - pos_l["entry"]) / abs(pos_l["entry"] - pos_l["stop"]), 1) >= 2.0
+    assert 2 <= len(auto_l["callouts"]) <= 3
+    assert len(auto_l["checklist"]) == 7
+
+    # Invert candles to verify SHORT polarity
+    inv_bars = [
+        {
+            "time": b["time"],
+            "open": 7600.0 - b["open"],
+            "high": 7600.0 - b["low"],
+            "low": 7600.0 - b["high"],
+            "close": 7600.0 - b["close"],
+            "volume": b["volume"],
+        }
+        for b in _ict_sample_candles()
+    ]
+    short_res = detect_ict_structure(inv_bars, precision=2, interval="15m")
+    auto_s = short_res.get("auto_setup")
+    assert auto_s is not None
+    assert auto_s["side"] == "SHORT"
+    pos_s = auto_s["position"]
+    assert pos_s["tp2"] < pos_s["tp1"] < pos_s["entry"] < pos_s["stop"]
+    assert round(abs(pos_s["tp2"] - pos_s["entry"]) / abs(pos_s["entry"] - pos_s["stop"]), 1) >= 2.0
+    assert 2 <= len(auto_s["callouts"]) <= 3
+    assert len(auto_s["checklist"]) == 7
 
 
 def test_normalize_annotations_handles_valid_and_invalid_payloads():

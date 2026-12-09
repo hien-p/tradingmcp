@@ -78,8 +78,9 @@ VALID_INDICATORS = (
     "ict",
     "pd_ote",
     "sessions",
+    "auto_setup",
 )
-DEFAULT_INDICATORS = ("ema20", "ema50", "volume", "rsi", "ict")
+DEFAULT_INDICATORS = ("ema20", "ema50", "volume", "rsi", "ict", "auto_setup")
 DEFAULT_WATCHLIST = ["BTC-USD", "XAUUSD", "ETH-USD", "EURUSD=X", "NVDA", "AAPL", "SPY"]
 
 
@@ -744,7 +745,7 @@ def get_chart_data(
 
     full_ict = detect_ict_structure(all_candles, precision=precision, interval=eff_interval)
     five_questions = full_ict.get("five_questions")
-    ict_payload = full_ict if any(k in active_indicators for k in ("ict", "pd_ote", "sessions")) else None
+    ict_payload = full_ict if any(k in active_indicators for k in ("ict", "pd_ote", "sessions", "auto_setup")) else None
     agent_annotations = normalize_annotations(annotations)
 
     return {

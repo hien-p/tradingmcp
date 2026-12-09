@@ -203,6 +203,7 @@ const OVERLAY_DEFS = [
   { id: 'ict', label: 'ICT' },
   { id: 'pd_ote', label: 'P/D OTE' },
   { id: 'sessions', label: 'Killzones' },
+  { id: 'auto_setup', label: 'A+ Setup' },
 ] as const;
 const PANE_DEFS: ReadonlyArray<{ id: SubPaneMode; label: string }> = [
   { id: 'rsi', label: 'RSI 14' },
@@ -217,7 +218,7 @@ const state = {
   interval: '1d',
   period: '6mo',
   source: 'auto',
-  overlays: new Set<string>(['ema20', 'ema50', 'volume', 'ict']),
+  overlays: new Set<string>(['ema20', 'ema50', 'volume', 'ict', 'auto_setup']),
   pane: 'rsi' as SubPaneMode,
   strategy: '',
   showFiveQ: false,
@@ -786,6 +787,7 @@ function renderPayload(payload: ChartPayload) {
     state.overlays.has('ict'),
     state.overlays.has('pd_ote'),
     state.overlays.has('sessions'),
+    state.overlays.has('auto_setup'),
   );
   drawingManager.setAgentAnnotations(payload.agent_annotations ?? null);
   drawingManager.resize();
@@ -811,12 +813,26 @@ function renderFiveQuestions(payload: ChartPayload | null) {
     ['4. What Could Happen Next?', fq.what_could_happen_next],
     ['5. Where Do We Stand?', fq.where_do_we_stand],
   ];
+  const checklist = payload?.ict_structure?.auto_setup?.checklist ?? [];
+  const score = payload?.ict_structure?.auto_setup?.score ?? 0;
+  const model = payload?.ict_structure?.auto_setup?.model ?? '';
+  const clHtml =
+    checklist.length > 0
+      ? `<div class="fq-subhead"><span>A+ Checklist (${score}/${checklist.length})</span><span class="fq-model">${model}</span></div>` +
+        checklist
+          .map(
+            (c) =>
+              `<div class="fq-cl-row"><span class="fq-badge ${c.status === 'PASS' ? 'pass' : 'wait'}">${c.status}</span><span class="fq-cl-lbl">${c.step}. ${c.label}</span><span class="fq-cl-dtl">${c.detail}</span></div>`,
+          )
+          .join('')
+      : '';
   const header = `<div class="fq-head"><span>5-Question Desk Read</span><button id="fq-close-btn" class="fq-close" type="button" aria-label="Close 5Q">x</button></div>`;
   els.fiveQPanel.innerHTML =
     header +
     rows
       .map(([q, a]) => `<div class="fq-row"><div class="fq-q">${q}</div><div class="fq-a">${a}</div></div>`)
-      .join('');
+      .join('') +
+    clHtml;
   document.getElementById('fq-close-btn')?.addEventListener('click', () => {
     state.showFiveQ = false;
     renderFiveQuestions(state.payload);
@@ -992,6 +1008,18 @@ function renderControls() {
         state.overlays.delete(ov.id);
       } else {
         state.overlays.add(ov.id);
+      }
+      const clientOnly = new Set(['ict', 'pd_ote', 'sessions', 'auto_setup']);
+      if (clientOnly.has(ov.id) && state.payload?.ict_structure) {
+        drawingManager.setIctOverlay(
+          state.payload.ict_structure,
+          state.overlays.has('ict'),
+          state.overlays.has('pd_ote'),
+          state.overlays.has('sessions'),
+          state.overlays.has('auto_setup'),
+        );
+        renderControls();
+        return;
       }
       void fetchChart();
     });

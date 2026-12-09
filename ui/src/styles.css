@@ -529,11 +529,11 @@ body {
 
 .five-q-panel {
   position: absolute;
-  top: 28px;
+  top: 8px;
   right: 78px;
   z-index: 6;
-  width: 380px;
-  max-height: calc(100% - 40px);
+  width: 390px;
+  max-height: calc(100% - 16px);
   overflow-y: auto;
   padding: 0;
   border-radius: 6px;
@@ -583,9 +583,9 @@ body {
 
 .fq-row {
   display: grid;
-  grid-template-columns: 122px 1fr;
+  grid-template-columns: 118px 1fr;
   gap: 8px;
-  padding: 6px 10px;
+  padding: 4px 10px;
   border-bottom: 1px solid var(--border-secondary);
 }
 
@@ -601,6 +601,69 @@ body {
 
 .fq-a {
   color: var(--text-primary);
+}
+
+.fq-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px;
+  border-top: 1px solid var(--border-primary);
+  border-bottom: 1px solid var(--border-secondary);
+  background: var(--bg-secondary);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--accent-up);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.fq-model {
+  color: var(--text-secondary);
+  font-weight: 600;
+  text-transform: none;
+}
+
+.fq-cl-row {
+  display: grid;
+  grid-template-columns: 38px 136px 1fr;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 10px;
+  border-bottom: 1px solid var(--border-secondary);
+  font-size: 10px;
+}
+
+.fq-cl-row:last-child {
+  border-bottom: 0;
+}
+
+.fq-badge {
+  display: inline-block;
+  text-align: center;
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.fq-badge.pass {
+  color: #10b981;
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.fq-badge.wait {
+  color: var(--text-tertiary);
+  background: var(--bg-tertiary);
+}
+
+.fq-cl-lbl {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.fq-cl-dtl {
+  color: var(--text-secondary);
 }
 
 .charts-stage {

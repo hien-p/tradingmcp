@@ -523,6 +523,306 @@ def _compute_dealing_range(
     }
 
 
+def _detect_cisd(
+    candles: list[dict[str, Any]],
+    side: str,
+    anchor_idx: int,
+    precision: int,
+) -> Optional[dict[str, Any]]:
+    """Find the Change in State of Delivery (open of last opposing candle before displacement)."""
+    if len(candles) < 4:
+        return None
+    start = max(1, anchor_idx - 25)
+    end = min(len(candles) - 1, anchor_idx)
+    last_time = candles[-1]["time"]
+    if side == "LONG":
+        for idx in range(end - 1, start - 1, -1):
+            cur = candles[idx]
+            nxt = candles[idx + 1]
+            if cur["close"] < cur["open"] and nxt["close"] > cur["open"]:
+                return {
+                    "price": _r(cur["open"], precision),
+                    "t1": cur["time"],
+                    "t2": last_time,
+                    "label": "CISD",
+                    "color": "#10b981",
+                    "style": "dashed",
+                }
+    else:
+        for idx in range(end - 1, start - 1, -1):
+            cur = candles[idx]
+            nxt = candles[idx + 1]
+            if cur["close"] > cur["open"] and nxt["close"] < cur["open"]:
+                return {
+                    "price": _r(cur["open"], precision),
+                    "t1": cur["time"],
+                    "t2": last_time,
+                    "label": "CISD",
+                    "color": "#ef5350",
+                    "style": "dashed",
+                }
+    return None
+
+
+def _detect_auto_setup_concept(
+    candles: list[dict[str, Any]],
+    zones: list[dict[str, Any]],
+    mss_events: list[dict[str, Any]],
+    levels: list[dict[str, Any]],
+    dealing_range: Optional[dict[str, Any]],
+    sessions: list[dict[str, Any]],
+    last_atr: float,
+    precision: int,
+    interval: str,
+) -> Optional[dict[str, Any]]:
+    """Build causal GTrader A+ setup box, numbered Chart-Example callouts, CISD, and 7-point checklist."""
+    if len(candles) < 12:
+        return None
+
+    atr = max(last_atr, abs(candles[-1]["close"]) * 0.0005, 1e-4)
+    cur_bar = candles[-1]
+    cur_close = float(cur_bar["close"])
+    bar_step = int(cur_bar["time"] - candles[-2]["time"]) if len(candles) >= 2 else 300
+    bar_step = max(60, bar_step)
+
+    if mss_events:
+        side = "LONG" if mss_events[-1]["direction"] == "BULL" else "SHORT"
+    elif dealing_range:
+        side = "LONG" if dealing_range["direction"] == "BULL" else "SHORT"
+    else:
+        side = "LONG" if cur_close >= candles[0]["open"] else "SHORT"
+
+    dir_key = "BULL" if side == "LONG" else "BEAR"
+    recent_start = max(0, len(candles) - 65)
+    recent_slice = candles[recent_start:]
+    if side == "LONG":
+        rel_idx = min(range(len(recent_slice)), key=lambda i: float(recent_slice[i]["low"]))
+    else:
+        rel_idx = max(range(len(recent_slice)), key=lambda i: float(recent_slice[i]["high"]))
+    sweep_idx = recent_start + rel_idx
+    sweep_bar = candles[sweep_idx]
+
+    swept_level_name = ""
+    level_refs = [(lv["label"], float(lv["price"])) for lv in levels]
+    for s in sessions[-4:]:
+        level_refs.append((f"{s['name']} High" if side == "SHORT" else f"{s['name']} Low", float(s["high"] if side == "SHORT" else s["low"])))
+    if side == "LONG":
+        for name, val in level_refs:
+            if float(sweep_bar["low"]) <= val <= float(sweep_bar["high"]) + atr * 0.25:
+                swept_level_name = name
+                break
+        sweep_label = f"Swept {swept_level_name}" if swept_level_name else "SSL Sweep + Rejection"
+    else:
+        for name, val in level_refs:
+            if float(sweep_bar["high"]) >= val >= float(sweep_bar["low"]) - atr * 0.25:
+                swept_level_name = name
+                break
+        sweep_label = f"Swept {swept_level_name}" if swept_level_name else "BSL Sweep + Rejection"
+
+    cisd = _detect_cisd(candles, side, min(len(candles) - 1, sweep_idx + 12), precision)
+    if cisd is None:
+        cisd = _detect_cisd(candles, side, len(candles) - 1, precision)
+
+    matching_zones = [z for z in zones if z.get("direction") == dir_key]
+    unicorns = [z for z in matching_zones if z.get("kind") == "UNICORN"]
+    bprs = [z for z in matching_zones if z.get("kind") == "BPR"]
+    pda_zones = [z for z in matching_zones if z.get("kind") in {"FVG", "iFVG", "OB", "BB"}]
+
+    ote_near_pda = False
+    if dealing_range and pda_zones:
+        ote_lo = min(dealing_range["ote_62"], dealing_range["ote_79"])
+        ote_hi = max(dealing_range["ote_62"], dealing_range["ote_79"])
+        for z in pda_zones:
+            if min(float(z["top"]), ote_hi) >= max(float(z["bottom"]), ote_lo):
+                ote_near_pda = True
+                break
+
+    if unicorns:
+        model_name = "Unicorn (BB+FVG)"
+        model_short = "Unicorn"
+        chosen_zone = unicorns[-1]
+    elif bprs:
+        model_name = "Venom (BPR)"
+        model_short = "Venom BPR"
+        chosen_zone = bprs[-1]
+    elif ote_near_pda:
+        model_name = "OTE 0.705"
+        model_short = "OTE"
+        chosen_zone = pda_zones[-1]
+    elif swept_level_name and cisd is not None:
+        model_name = "Turtle Soup (CISD)"
+        model_short = "Turtle Soup"
+        chosen_zone = pda_zones[-1] if pda_zones else None
+    else:
+        model_name = "MSS + CISD Retest"
+        model_short = "MSS Retest"
+        chosen_zone = pda_zones[-1] if pda_zones else None
+
+    # Compute strictly directional Entry, SL, TP1 (1R), TP2 (>= 2.0R)
+    candidate_entry = cur_close
+    if chosen_zone is not None and abs(float(chosen_zone["mid"]) - cur_close) <= atr * 3.0:
+        candidate_entry = float(chosen_zone["top"] if side == "LONG" else chosen_zone["bottom"])
+    elif cisd is not None and abs(float(cisd["price"]) - cur_close) <= atr * 2.5:
+        candidate_entry = float(cisd["price"])
+
+    if side == "LONG":
+        entry = _r(min(cur_close + atr * 0.4, max(candidate_entry, cur_close - atr * 1.5)), precision)
+        raw_risk = max(entry - (float(sweep_bar["low"]) - atr * 0.25), atr * 0.9)
+        risk = min(raw_risk, atr * 4.5)
+        stop = _r(entry - risk, precision)
+        tp1 = _r(entry + risk, precision)
+        erl_cands = [
+            float(lv["price"]) for lv in levels if float(lv["price"]) > entry + risk * 1.9
+        ]
+        if dealing_range and dealing_range["high"] > entry + risk * 1.9:
+            erl_cands.append(float(dealing_range["high"]))
+        valid_tps = [p for p in erl_cands if 2.0 <= (p - entry) / risk <= 4.5]
+        tp2 = _r(min(valid_tps), precision) if valid_tps else _r(entry + risk * 2.5, precision)
+        if not (stop < entry < tp1 < tp2):
+            stop = _r(entry - max(atr, 1e-4), precision)
+            tp1 = _r(entry + abs(entry - stop), precision)
+            tp2 = _r(entry + abs(entry - stop) * 2.0, precision)
+    else:
+        entry = _r(max(cur_close - atr * 0.4, min(candidate_entry, cur_close + atr * 1.5)), precision)
+        raw_risk = max((float(sweep_bar["high"]) + atr * 0.25) - entry, atr * 0.9)
+        risk = min(raw_risk, atr * 4.5)
+        stop = _r(entry + risk, precision)
+        tp1 = _r(entry - risk, precision)
+        erl_cands = [
+            float(lv["price"]) for lv in levels if float(lv["price"]) < entry - risk * 1.9
+        ]
+        if dealing_range and dealing_range["low"] < entry - risk * 1.9:
+            erl_cands.append(float(dealing_range["low"]))
+        valid_tps = [p for p in erl_cands if 2.0 <= (entry - p) / risk <= 4.5]
+        tp2 = _r(max(valid_tps), precision) if valid_tps else _r(entry - risk * 2.5, precision)
+        if not (tp2 < tp1 < entry < stop):
+            stop = _r(entry + max(atr, 1e-4), precision)
+            tp1 = _r(entry - abs(stop - entry), precision)
+            tp2 = _r(entry - abs(stop - entry) * 2.0, precision)
+
+    eff_risk = max(1e-6, abs(entry - stop))
+    rr = round(abs(tp2 - entry) / eff_risk, 1)
+
+    pos_t1 = candles[-min(14, len(candles))]["time"]
+    pos_t2 = int(cur_bar["time"]) + bar_step * 10
+    position = {
+        "side": side,
+        "t1": pos_t1,
+        "t2": pos_t2,
+        "entry": entry,
+        "stop": stop,
+        "tp1": tp1,
+        "tp2": tp2,
+        "label": model_short,
+    }
+
+    # Build 3 numbered GTrader / Chart-Example story callouts with curved arrow pointers
+    callouts: list[dict[str, Any]] = [
+        {
+            "time": sweep_bar["time"],
+            "price": _r(float(sweep_bar["low"]) - atr * 1.1 if side == "LONG" else float(sweep_bar["high"]) + atr * 1.1, precision),
+            "text": f"1. {sweep_label}",
+            "target_time": sweep_bar["time"],
+            "target_price": _r(float(sweep_bar["low"]) if side == "LONG" else float(sweep_bar["high"]), precision),
+            "color": "#3b82f6",
+        },
+    ]
+
+    if mss_events:
+        last_m = mss_events[-1]
+        shift_label = f"2. {last_m['label']}" + (" + CISD" if cisd else "")
+        shift_time = last_m["t2"]
+        shift_price = float(last_m["price"])
+    elif cisd:
+        shift_label = "2. CISD Confirmed"
+        shift_time = cisd["t1"]
+        shift_price = float(cisd["price"])
+    else:
+        shift_label = f"2. Structure Shift ({interval})"
+        shift_time = candles[-min(8, len(candles))]["time"]
+        shift_price = entry
+
+    callouts.append({
+        "time": shift_time,
+        "price": _r(shift_price + atr * 1.2 if side == "LONG" else shift_price - atr * 1.2, precision),
+        "text": shift_label,
+        "target_time": shift_time,
+        "target_price": shift_price,
+        "color": "#10b981" if side == "LONG" else "#ef4444",
+    })
+
+    entry_callout_t = candles[-min(24, len(candles))]["time"]
+    callouts.append({
+        "time": entry_callout_t,
+        "price": _r(entry + atr * 1.3 if side == "LONG" else entry - atr * 1.3, precision),
+        "text": f"3. {model_short} {side} (1:{rr:.1f})",
+        "target_time": pos_t1,
+        "target_price": entry,
+        "color": "#f59e0b",
+    })
+
+    # Build 7-point GTrader A+ Setup Checklist
+    ny_dt = datetime.fromtimestamp(int(cur_bar["time"]), tz=timezone.utc).astimezone(ZoneInfo("America/New_York"))
+    hr = ny_dt.hour
+    in_killzone = (hr >= 19) or (2 <= hr < 5) or (8 <= hr < 12) or (13 <= hr < 15)
+    pos_pct = float(dealing_range["position_pct"]) if dealing_range else 50.0
+    pd_aligned = (side == "LONG" and pos_pct <= 52.0) or (side == "SHORT" and pos_pct >= 48.0)
+    checklist = [
+        {
+            "step": 1,
+            "label": "Killzone / Time Window",
+            "status": "PASS" if in_killzone else "WAIT",
+            "detail": f"{ny_dt.strftime('%H:%M')} EST ({'Killzone active' if in_killzone else 'Outside KZ'})",
+        },
+        {
+            "step": 2,
+            "label": "Bias & P/D Zone",
+            "status": "PASS" if pd_aligned else "WAIT",
+            "detail": f"{dealing_range['current_zone']} ({pos_pct:.0f}%)" if dealing_range else side,
+        },
+        {
+            "step": 3,
+            "label": "Liquidity Sweep (ERL)",
+            "status": "PASS" if swept_level_name else "WAIT",
+            "detail": sweep_label,
+        },
+        {
+            "step": 4,
+            "label": "PD Array (FVG/OB/BPR)",
+            "status": "PASS" if matching_zones else "WAIT",
+            "detail": chosen_zone["label"] if chosen_zone else "Awaiting fresh PDA",
+        },
+        {
+            "step": 5,
+            "label": "MSS / CISD Confirmation",
+            "status": "PASS" if (mss_events or cisd) else "WAIT",
+            "detail": shift_label.replace("2. ", ""),
+        },
+        {
+            "step": 6,
+            "label": "A+ Entry Confluence",
+            "status": "PASS" if (unicorns or bprs or ote_near_pda) else "WAIT",
+            "detail": model_name,
+        },
+        {
+            "step": 7,
+            "label": "Risk & R:R >= 1:2",
+            "status": "PASS" if rr >= 2.0 else "WAIT",
+            "detail": f"SL {stop} / TP {tp2} (1:{rr:.1f})",
+        },
+    ]
+
+    return {
+        "model": model_name,
+        "side": side,
+        "position": position,
+        "cisd": cisd,
+        "callouts": callouts,
+        "checklist": checklist,
+        "score": sum(1 for c in checklist if c["status"] == "PASS"),
+    }
+
+
 def detect_ict_structure(
     candles: list[dict[str, Any]],
     precision: int = 2,
@@ -537,6 +837,7 @@ def detect_ict_structure(
             "mss": [],
             "sessions": [],
             "dealing_range": None,
+            "auto_setup": None,
             "five_questions": {
                 "what_just_happened": "Insufficient bars for ICT structure detection.",
                 "whos_in_control": "Neutral",
@@ -585,6 +886,17 @@ def detect_ict_structure(
         levels.append({"price": ssl["price"], "label": "SSL", "t1": ssl["time"], "t2": last_time, "color": "#38bdf8", "style": "solid"})
 
     zones = _prune_overlapping_zones([*fvgs, *bprs, *obs], max_total=4)
+    auto_setup = _detect_auto_setup_concept(
+        candles=candles,
+        zones=zones,
+        mss_events=mss_events,
+        levels=levels,
+        dealing_range=dealing_range,
+        sessions=sessions,
+        last_atr=last_atr,
+        precision=precision,
+        interval=interval,
+    )
 
     # Build 5-Question Desk Read
     last_mss = mss_events[-1] if mss_events else None
@@ -641,6 +953,7 @@ def detect_ict_structure(
         "mss": mss_events,
         "sessions": sessions,
         "dealing_range": dealing_range,
+        "auto_setup": auto_setup,
         "five_questions": {
             "what_just_happened": q1,
             "whos_in_control": ctrl,

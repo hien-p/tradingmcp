@@ -118,6 +118,23 @@ export interface IctSession {
   low: number;
 }
 
+export interface IctChecklistItem {
+  step: number;
+  label: string;
+  status: 'PASS' | 'WAIT';
+  detail: string;
+}
+
+export interface IctAutoSetup {
+  model: string;
+  side: 'LONG' | 'SHORT';
+  position: AgentPosition;
+  cisd?: IctLevel | null;
+  callouts: AgentCallout[];
+  checklist: IctChecklistItem[];
+  score: number;
+}
+
 export interface IctStructurePayload {
   swings: IctSwing[];
   levels: IctLevel[];
@@ -125,6 +142,7 @@ export interface IctStructurePayload {
   mss: IctMss[];
   sessions?: IctSession[];
   dealing_range: DealingRange | null;
+  auto_setup?: IctAutoSetup | null;
 }
 
 export interface AgentAnnotationsPayload {
@@ -231,6 +249,7 @@ export class ChartDrawingManager {
   private showIct = true;
   private showPdOte = false;
   private showSessions = false;
+  private showAutoSetup = true;
 
   private drawings: UserDrawing[] = [];
   private selectedId: string | null = null;
@@ -268,11 +287,18 @@ export class ChartDrawingManager {
     this.bindEvents();
   }
 
-  public setIctOverlay(ict: IctStructurePayload | null, showIct: boolean, showPdOte: boolean, showSessions = false) {
+  public setIctOverlay(
+    ict: IctStructurePayload | null,
+    showIct: boolean,
+    showPdOte: boolean,
+    showSessions = false,
+    showAutoSetup = true,
+  ) {
     this.ictData = ict;
     this.showIct = showIct;
     this.showPdOte = showPdOte;
     this.showSessions = showSessions;
+    this.showAutoSetup = showAutoSetup;
     this.scheduleDraw();
   }
 
@@ -814,12 +840,28 @@ export class ChartDrawingManager {
       for (const z of this.agentData.zones) this.drawZoneBox(ctx, maxDrawW, z);
     }
 
-    // 2. High-Priority Agent Annotations (Trade R:R, Curved Callouts, Custom Levels, Fib)
+    // 2. High-Priority Agent Annotations or Auto A+ Setup Concept (Trade R:R, CISD, Curved Callouts)
+    const hasCustomPos = Boolean(this.agentData && this.agentData.positions.length > 0);
+    const hasCustomCallouts = Boolean(this.agentData && this.agentData.callouts.length > 0);
+
     if (this.agentData) {
       for (const pos of this.agentData.positions) this.drawAgentPosition(ctx, maxDrawW, maxY, pos);
       for (const co of this.agentData.callouts) this.drawCallout(ctx, co, maxDrawW, maxY);
       for (const lv of this.agentData.levels) this.drawLevelLine(ctx, maxDrawW, maxY, lv);
       if (this.agentData.fib) this.drawFibBox(ctx, maxDrawW, maxY, this.agentData.fib);
+    }
+
+    if (this.showAutoSetup && this.ictData?.auto_setup) {
+      const setup = this.ictData.auto_setup;
+      if (!hasCustomPos && setup.position) {
+        this.drawAgentPosition(ctx, maxDrawW, maxY, setup.position);
+      }
+      if (!hasCustomCallouts && setup.callouts) {
+        for (const co of setup.callouts) this.drawCallout(ctx, co, maxDrawW, maxY);
+      }
+      if (setup.cisd) {
+        this.drawLevelLine(ctx, maxDrawW, maxY, setup.cisd);
+      }
     }
 
     // 3. Auto ICT Lines & Deferred Non-Colliding Labels
@@ -1177,11 +1219,17 @@ export class ChartDrawingManager {
     const rr = risk > 0 ? reward / risk : 2.0;
 
     ctx.save();
-    // Clean borderless TradingView-style Profit & Stop boxes
+    const clampY = (y: number) => Math.max(4, Math.min(maxY + 12, y));
+    // Clean borderless TradingView-style Profit & Stop boxes clamped to viewport
+    const tpBoxTop = Math.min(clampY(yEntry), clampY(yTp));
+    const tpBoxBot = Math.max(clampY(yEntry), clampY(yTp));
     ctx.fillStyle = 'rgba(38, 166, 154, 0.24)';
-    ctx.fillRect(x1, Math.min(yEntry, yTp), rw, Math.abs(yTp - yEntry));
+    ctx.fillRect(x1, tpBoxTop, rw, Math.max(2, tpBoxBot - tpBoxTop));
+
+    const slBoxTop = Math.min(clampY(yEntry), clampY(yStop));
+    const slBoxBot = Math.max(clampY(yEntry), clampY(yStop));
     ctx.fillStyle = 'rgba(239, 83, 80, 0.18)';
-    ctx.fillRect(x1, Math.min(yEntry, yStop), rw, Math.abs(yStop - yEntry));
+    ctx.fillRect(x1, slBoxTop, rw, Math.max(2, slBoxBot - slBoxTop));
 
     // Entry divider + subtle diagonal target projection (like GTrader Position tool)
     ctx.strokeStyle = 'rgba(100, 116, 139, 0.7)';
@@ -1195,17 +1243,18 @@ export class ChartDrawingManager {
     ctx.setLineDash([3, 3]);
     ctx.beginPath();
     ctx.moveTo(x1, yEntry);
-    ctx.lineTo(x1 + rw, yTp);
+    ctx.lineTo(x1 + rw, clampY(yTp));
     ctx.stroke();
     ctx.setLineDash([]);
 
     ctx.font = '600 10px Inter, system-ui, sans-serif';
     const placeTag = (yRef: number, txt: string, accent: string) => {
+      const clampedRef = Math.max(18, Math.min(maxY - 2, yRef));
       const tw = ctx.measureText(txt).width;
       const pw = tw + 10;
       const placeRight = x1 + rw + pw + 8 <= maxDrawW;
       const rawX = placeRight ? x1 + rw + 4 : Math.max(6, x1 - pw - 4);
-      const slot = this.reserveLabelRect(rawX, yRef - 8, pw, 16, 18, maxY, 32);
+      const slot = this.reserveLabelRect(rawX, clampedRef - 8, pw, 16, 18, maxY, 32);
       if (slot) {
         this.drawCompactTag(ctx, slot.x, slot.y + 8, txt, accent);
       }
@@ -1215,13 +1264,15 @@ export class ChartDrawingManager {
       if (tpVal == null || Math.abs(tpVal - tpMain) < 1e-6) continue;
       const yMid = this.priceToY(tpVal);
       if (yMid === null) continue;
-      ctx.strokeStyle = 'rgba(38, 166, 154, 0.6)';
-      ctx.setLineDash([3, 3]);
-      ctx.beginPath();
-      ctx.moveTo(x1, yMid);
-      ctx.lineTo(x1 + rw, yMid);
-      ctx.stroke();
-      ctx.setLineDash([]);
+      if (yMid >= 4 && yMid <= maxY + 8) {
+        ctx.strokeStyle = 'rgba(38, 166, 154, 0.6)';
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(x1, yMid);
+        ctx.lineTo(x1 + rw, yMid);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
       placeTag(yMid, `${tag} ${tpVal.toFixed(prec)}`, '#10b981');
     }
 
