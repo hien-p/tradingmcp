@@ -75,13 +75,16 @@
           <div class="control-cluster">
             <label class="cluster-label" for="source-select">Feed</label>
             <select id="source-select" class="select-input">
-              <option value="auto">Auto (Spot)</option>
-              <option value="spot">Spot / HL</option>
-              <option value="yahoo">Yahoo</option>
+              <option value="auto">Auto (Broker/Spot)</option>
+              <option value="broker">Broker Spot-Aligned</option>
+              <option value="hyperliquid">Hyperliquid (xyz:GOLD)</option>
+              <option value="lse">LSE Terminal</option>
+              <option value="yahoo">Yahoo Finance</option>
             </select>
           </div>
         </div>
 
+        <div id="compare-strip" class="compare-strip hidden" aria-label="Cross-source price comparison"></div>
         <div id="notice-bar" class="notice-bar hidden"></div>
         <div id="bt-strip" class="bt-strip hidden"></div>
       </header>

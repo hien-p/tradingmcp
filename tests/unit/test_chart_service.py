@@ -72,33 +72,58 @@ def test_get_chart_data_all_overlays_and_backtest(monkeypatch):
     assert "Backtest (supertrend)" in summary
 
 
-def test_spot_metal_uses_hyperliquid_and_swissquote_spot(monkeypatch):
+def test_spot_metal_auto_aligns_yahoo_to_broker_and_hyperliquid_is_optional(monkeypatch):
     hl_bars = _synthetic_candles(120, 300, base=3775.0)
-    monkeypatch.setattr(chart_service, "read_optional_mt5_spot", lambda *_a, **_kw: None)
+    yf_bars = _synthetic_candles(120, 300, base=3800.0)
     monkeypatch.setattr(
         chart_service,
-        "fetch_swissquote_spot",
-        lambda *_a, **_kw: {"bid": 3774.6, "ask": 3775.2, "mid": 3774.9, "source": "Swissquote Spot"},
+        "read_optional_mt5_spot",
+        lambda *_a, **_kw: {"bid": 3781.9, "ask": 3782.3, "mid": 3782.1, "source": "MT5:uzo-live"},
     )
+    monkeypatch.setattr(chart_service, "fetch_swissquote_spot", lambda *_a, **_kw: None)
     monkeypatch.setattr(
         chart_service,
         "fetch_hyperliquid_candles",
         lambda *_a, **_kw: {"candles": hl_bars, "precision": 2, "source": "Hyperliquid (xyz:GOLD)"},
     )
+    monkeypatch.setattr(
+        chart_service,
+        "fetch_ohlcv_chart",
+        lambda symbol, period="6mo", interval="1d": {
+            "meta": {"regularMarketPrice": yf_bars[-1]["close"], "currency": "USD", "exchangeName": "CMX"},
+            "candles": yf_bars,
+            "precision": 2,
+        },
+    )
 
-    out = chart_service.get_chart_data(symbol="XAUUSD", period="5d", interval="5m")
-    assert out["ok"] is True
-    assert out["symbol"] == "XAUUSD"
-    assert out["exchange"] == "SPOT"
-    assert "Swissquote Spot" in out["data_source"]
-    assert out["meta"]["bid"] == 3774.6
-    assert out["meta"]["ask"] == 3775.2
-    assert out["candles"][-1]["close"] == 3774.9
+    # Auto/Broker aligns Yahoo futures to live MT5 broker Spot without forcing Hyperliquid
+    auto_out = chart_service.get_chart_data(symbol="XAUUSD", period="5d", interval="5m", source="auto")
+    assert auto_out["ok"] is True
+    assert auto_out["symbol"] == "XAUUSD"
+    assert auto_out["exchange"] == "SPOT"
+    assert "MT5:uzo-live" in auto_out["data_source"]
+    assert auto_out["meta"]["bid"] == 3781.9
+    assert auto_out["candles"][-1]["close"] == 3782.1
+
+    # Explicit Hyperliquid option returns Hyperliquid xyz:GOLD candles directly
+    hl_out = chart_service.get_chart_data(symbol="XAUUSD", period="5d", interval="5m", source="hyperliquid")
+    assert hl_out["ok"] is True
+    assert hl_out["exchange"] == "HYPERLIQUID"
+    assert hl_out["data_source"] == "Hyperliquid (xyz:GOLD)"
+    assert hl_out["candles"][-1]["close"] == hl_bars[-1]["close"]
 
 
-def test_spot_metal_yahoo_fallback_aligns_futures_and_explicit_yahoo_keeps_futures(monkeypatch):
+def test_lse_feed_and_explicit_yahoo_feed(tmp_path, monkeypatch):
     futures_bars = _synthetic_candles(80, 86400, base=3800.0)
+    lse_dir = tmp_path / "lse"
+    lse_dir.mkdir()
+    lines = ["ts,open,high,low,close,volume"]
+    for i in range(25):
+        p = 3760.0 + i * 0.5
+        lines.append(f"{1796000400 + i * 900},{p},{p+1.0},{p-0.5},{p+0.25},100")
+    (lse_dir / "OANDA_XAUUSD_M15_1Y.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+    monkeypatch.setenv("TRADINGMCP_LSE_DATA_DIR", str(lse_dir))
     monkeypatch.setattr(chart_service, "read_optional_mt5_spot", lambda *_a, **_kw: None)
     monkeypatch.setattr(chart_service, "fetch_hyperliquid_candles", lambda *_a, **_kw: None)
     monkeypatch.setattr(
@@ -116,11 +141,10 @@ def test_spot_metal_yahoo_fallback_aligns_futures_and_explicit_yahoo_keeps_futur
         },
     )
 
-    aligned = chart_service.get_chart_data(symbol="XAUUSD", period="3mo", interval="1d", source="auto")
-    assert aligned["ok"] is True
-    assert aligned["symbol"] == "XAUUSD"
-    assert aligned["candles"][-1]["close"] == 3776.8
-    assert any("Aligned GC=F futures" in n for n in aligned["notes"])
+    lse_out = chart_service.get_chart_data(symbol="XAUUSD", period="1mo", interval="15m", source="lse")
+    assert lse_out["ok"] is True
+    assert lse_out["exchange"] == "LSE"
+    assert "LSE Terminal" in lse_out["data_source"]
 
     raw_yf = chart_service.get_chart_data(symbol="XAUUSD", period="3mo", interval="1d", source="yahoo")
     assert raw_yf["ok"] is True

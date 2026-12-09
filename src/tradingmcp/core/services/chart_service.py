@@ -41,6 +41,7 @@ from tradingmcp.core.services.smart_money_service import (
     compute_smart_money_composite,
     yahoo_symbol_for,
 )
+from tradingmcp.core.services.cross_source_service import load_lse_dataset
 from tradingmcp.core.services.spot_feed_service import (
     align_candles_to_spot,
     back_adjust_futures_rollover,
@@ -61,7 +62,7 @@ _MAX_CHART_BARS = 600
 
 VALID_PERIODS = ("1d", "5d", "1mo", "3mo", "6mo", "1y", "2y", "5y")
 VALID_INTERVALS = ("5m", "15m", "30m", "1h", "4h", "1d", "1wk")
-VALID_SOURCES = ("auto", "spot", "yahoo")
+VALID_SOURCES = ("auto", "broker", "spot", "hyperliquid", "lse", "yahoo")
 VALID_INDICATORS = (
     "ema20",
     "ema50",
@@ -494,15 +495,6 @@ def get_chart_data(
     yahoo_symbol, display_symbol, metal_note = _resolve_symbol(raw_upper, exchange)
     notes: list[str] = []
 
-    # Decide primary feed routing
-    prefer_hl_metal = metal_spec is not None and eff_source in {"auto", "spot"} and requested_period != "5y"
-    prefer_hl_crypto = (
-        crypto_coin is not None
-        and eff_source in {"auto", "spot"}
-        and (eff_source == "spot" or eff_interval in {"5m", "15m", "30m", "1h", "4h"})
-        and requested_period in {"1d", "5d", "1mo", "3mo", "6mo"}
-    )
-
     all_candles: list[dict[str, Any]] = []
     precision = 2
     meta: dict[str, Any] = {}
@@ -511,8 +503,8 @@ def get_chart_data(
     out_exchange: Optional[str] = None
     live_spot_quote: Optional[dict[str, Any]] = None
 
-    # Resolve live Spot reference quote for Metals or FX when source allows Spot
-    if eff_source in {"auto", "spot"}:
+    # Resolve live Broker / Spot reference quote when source uses Broker/Spot alignment
+    if eff_source in {"auto", "broker", "spot"}:
         if metal_spec is not None:
             live_spot_quote = read_optional_mt5_spot(metal_spec.pair_key)
             if live_spot_quote is None and metal_spec.swissquote_pair:
@@ -522,9 +514,33 @@ def get_chart_data(
             mt5_key = raw_upper.replace("=X", "").replace("/", "")
             live_spot_quote = read_optional_mt5_spot(mt5_key) or fetch_swissquote_spot(sq_pair, sq_prec)
 
-    # 1. Try Hyperliquid Spot/Perp candles for Metals or intraday Crypto
-    hl_target = metal_spec.hl_coin if prefer_hl_metal else (crypto_coin if prefer_hl_crypto else None)
-    if hl_target:
+    # 1. Explicit LSE Terminal local dataset
+    if eff_source == "lse":
+        eff_period = requested_period
+        lse_res = load_lse_dataset(raw_upper, interval=eff_interval, period=eff_period)
+        if lse_res and len(lse_res["candles"]) >= 10:
+            all_candles = lse_res["candles"]
+            precision = lse_res["precision"]
+            out_symbol = display_symbol
+            out_exchange = "LSE"
+            data_source = f"LSE Terminal ({lse_res['dataset_file']})"
+            notes.append(
+                f"Historical LSE Terminal CSV ({lse_res['total_rows']} rows, latest bar {lse_res['as_of_utc']}, age {lse_res['age_hours']}h)."
+            )
+        else:
+            return make_error(
+                ErrorCode.NO_DATA,
+                f"No LSE Terminal CSV dataset found for {raw_upper!r}. Set TRADINGMCP_LSE_DATA_DIR or switch Feed to Auto (Broker/Spot).",
+            )
+
+    # 2. Explicit Hyperliquid perp/spot candles (strictly opt-in via source='hyperliquid')
+    if not all_candles and eff_source == "hyperliquid":
+        hl_target = metal_spec.hl_coin if metal_spec else crypto_coin
+        if not hl_target:
+            return make_error(
+                ErrorCode.NO_DATA,
+                f"Symbol {raw_upper!r} is not mapped on Hyperliquid. Switch Feed to Auto (Broker/Spot) or Yahoo Finance.",
+            )
         eff_period, clamp_note = _clamp_period_for_interval(requested_period, eff_interval, using_hl=True)
         hl_res = fetch_hyperliquid_candles(
             hl_target,
@@ -532,26 +548,21 @@ def get_chart_data(
             period=eff_period,
             precision=metal_spec.precision if metal_spec else None,
         )
-        if hl_res and len(hl_res["candles"]) >= 10:
-            if clamp_note:
-                notes.append(clamp_note)
-            all_candles = hl_res["candles"]
-            precision = hl_res["precision"]
-            out_symbol = display_symbol if metal_spec else yahoo_symbol
-            out_exchange = "SPOT" if metal_spec else "HYPERLIQUID"
-            data_source = hl_res["source"]
+        if not hl_res or len(hl_res["candles"]) < 5:
+            return make_error(
+                ErrorCode.UPSTREAM_ERROR,
+                f"Hyperliquid returned no candles for {hl_target!r}.",
+                retryable=True,
+            )
+        if clamp_note:
+            notes.append(clamp_note)
+        all_candles = hl_res["candles"]
+        precision = hl_res["precision"]
+        out_symbol = display_symbol if metal_spec else yahoo_symbol
+        out_exchange = "HYPERLIQUID"
+        data_source = hl_res["source"]
 
-            if metal_spec and live_spot_quote:
-                all_candles, offset = align_candles_to_spot(all_candles, live_spot_quote["mid"], precision)
-                data_source = f"Spot ({metal_spec.hl_coin} + {live_spot_quote['source']})"
-                if abs(offset) > 0:
-                    notes.append(
-                        f"Spot-aligned to {live_spot_quote['source']} ({live_spot_quote['bid']}/{live_spot_quote['ask']})."
-                    )
-            elif metal_spec:
-                data_source = f"Spot ({metal_spec.hl_coin})"
-
-    # 2. Yahoo Finance fallback (or explicit Yahoo / Equities / Indices / EGX / BIST / 5y Metals)
+    # 3. Yahoo Finance OHLCV + Broker/Spot rollover & basis alignment (or explicit Yahoo)
     if not all_candles:
         eff_period, clamp_note = _clamp_period_for_interval(requested_period, eff_interval, using_hl=False)
         if clamp_note:
@@ -559,48 +570,62 @@ def get_chart_data(
         try:
             fetched = fetch_ohlcv_chart(yahoo_symbol, eff_period, eff_interval)
         except Exception as exc:
-            return make_error(
-                ErrorCode.UPSTREAM_ERROR,
-                str(exc),
-                yahoo_symbol=yahoo_symbol,
-                retryable=True,
-            )
-        all_candles = fetched["candles"]
-        precision = fetched["precision"]
-        meta = fetched["meta"]
-        out_exchange = meta.get("fullExchangeName") or meta.get("exchangeName") or (exchange or "").upper() or None
-
-        # Repair continuous-futures rollover steps (`GC=F`, `SI=F`, etc.)
-        if yahoo_symbol.endswith("=F"):
-            all_candles, roll_count = back_adjust_futures_rollover(all_candles, precision)
-            if roll_count > 0:
-                notes.append(f"Back-adjusted {roll_count} futures contract rollover step(s).")
-
-        # If this was a Spot Metal alias on Auto/Spot and we have a Spot reference, align to true Spot!
-        if metal_spec is not None and eff_source in {"auto", "spot"}:
-            if live_spot_quote is None:
-                hl_probe = fetch_hyperliquid_candles(metal_spec.hl_coin, interval="5m", period="1d", precision=metal_spec.precision)
-                if hl_probe and hl_probe["candles"]:
-                    live_spot_quote = {"mid": hl_probe["candles"][-1]["close"], "source": f"Hyperliquid ({metal_spec.hl_coin})"}
-            if live_spot_quote:
-                all_candles, offset = align_candles_to_spot(all_candles, live_spot_quote["mid"], precision)
-                out_symbol = display_symbol
-                out_exchange = "SPOT"
-                data_source = f"Spot-aligned ({yahoo_symbol} -> {live_spot_quote['source']})"
-                notes.append(
-                    f"Aligned {yahoo_symbol} futures by {offset:+.{precision}f} USD to match {live_spot_quote['source']}."
+            # Fallback to Hyperliquid only if Yahoo failed and symbol has a Hyperliquid feed
+            hl_fallback = metal_spec.hl_coin if metal_spec else crypto_coin
+            if hl_fallback and eff_source in {"auto", "broker", "spot"}:
+                hl_p, hl_note = _clamp_period_for_interval(requested_period, eff_interval, using_hl=True)
+                hl_res = fetch_hyperliquid_candles(
+                    hl_fallback,
+                    interval=eff_interval,
+                    period=hl_p,
+                    precision=metal_spec.precision if metal_spec else None,
                 )
+                if hl_res and len(hl_res["candles"]) >= 5:
+                    eff_period = hl_p
+                    if hl_note:
+                        notes.append(hl_note)
+                    all_candles = hl_res["candles"]
+                    precision = hl_res["precision"]
+                    out_symbol = display_symbol if metal_spec else yahoo_symbol
+                    out_exchange = "SPOT" if metal_spec else "HYPERLIQUID"
+                    data_source = hl_res["source"]
+            if not all_candles:
+                return make_error(
+                    ErrorCode.UPSTREAM_ERROR,
+                    str(exc),
+                    yahoo_symbol=yahoo_symbol,
+                    retryable=True,
+                )
+        else:
+            all_candles = fetched["candles"]
+            precision = fetched["precision"]
+            meta = fetched["meta"]
+            out_exchange = meta.get("fullExchangeName") or meta.get("exchangeName") or (exchange or "").upper() or None
+
+            # Repair continuous-futures rollover steps (`GC=F`, `SI=F`, etc.)
+            if yahoo_symbol.endswith("=F"):
+                all_candles, roll_count = back_adjust_futures_rollover(all_candles, precision)
+                if roll_count > 0:
+                    notes.append(f"Back-adjusted {roll_count} futures contract rollover step(s).")
+
+            # Align spot metals or FX to live Broker / Swissquote Spot when in auto/broker/spot mode
+            if metal_spec is not None and eff_source in {"auto", "broker", "spot"}:
+                if live_spot_quote:
+                    all_candles, offset = align_candles_to_spot(all_candles, live_spot_quote["mid"], precision)
+                    out_symbol = display_symbol
+                    out_exchange = "SPOT"
+                    data_source = f"Broker Spot-Aligned ({live_spot_quote['source']})"
+                    notes.append(
+                        f"Aligned {yahoo_symbol} by {offset:+.{precision}f} USD to match {live_spot_quote['source']}."
+                    )
+                elif metal_note:
+                    notes.append(metal_note)
+            elif fx_sq is not None and eff_source in {"auto", "broker", "spot"} and live_spot_quote:
+                all_candles, offset = align_candles_to_spot(all_candles, live_spot_quote["mid"], precision, min_rel_gap=0.0002)
+                if abs(offset) > 0:
+                    data_source = f"Broker Spot-Aligned ({live_spot_quote['source']})"
             elif metal_note:
                 notes.append(metal_note)
-        elif fx_sq is not None and eff_source in {"auto", "spot"} and live_spot_quote:
-            all_candles, offset = align_candles_to_spot(all_candles, live_spot_quote["mid"], precision, min_rel_gap=0.0002)
-            if abs(offset) > 0:
-                data_source = f"Spot-aligned ({yahoo_symbol} -> {live_spot_quote['source']})"
-        elif metal_note:
-            notes.append(metal_note)
-    else:
-        # eff_period was already set in HL branch
-        pass
 
     closes = [c["close"] for c in all_candles]
     highs = [c["high"] for c in all_candles]

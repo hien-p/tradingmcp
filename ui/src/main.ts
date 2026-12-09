@@ -164,6 +164,14 @@ interface WatchQuote {
   error?: string;
 }
 
+interface CompareRow {
+  source: string;
+  kind: string;
+  price: number;
+  delta_bps?: number;
+  status?: string;
+}
+
 type SubPaneMode = 'rsi' | 'macd' | 'smart_money' | 'equity';
 
 const INTERVALS = ['5m', '15m', '1h', '4h', '1d', '1wk'] as const;
@@ -216,6 +224,7 @@ const els = {
   panePills: document.getElementById('pane-pills') as HTMLElement,
   strategySelect: document.getElementById('strategy-select') as HTMLSelectElement,
   sourceSelect: document.getElementById('source-select') as HTMLSelectElement,
+  compareStrip: document.getElementById('compare-strip') as HTMLElement,
   noticeBar: document.getElementById('notice-bar') as HTMLElement,
   btStrip: document.getElementById('bt-strip') as HTMLElement,
   mainLegend: document.getElementById('main-legend') as HTMLElement,
@@ -713,6 +722,7 @@ function renderPayload(payload: ChartPayload) {
 
   renderControls();
   renderWatchlist();
+  void loadCrossSourceCompare(payload.display_symbol || payload.symbol, payload.precision);
 }
 
 function activeIndicatorString(): string {
@@ -761,6 +771,53 @@ async function fetchChart(
   } catch (err) {
     setLoading(false);
     showError(err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function loadCrossSourceCompare(symbol: string, precision: number) {
+  if (!state.connected) return;
+  try {
+    const res = await app.callServerTool({
+      name: 'app_cross_source_audit',
+      arguments: { symbol },
+    });
+    const sc = res.structuredContent as { ok?: boolean; sources?: CompareRow[] } | undefined;
+    if (!sc?.ok || !Array.isArray(sc.sources) || sc.sources.length === 0) {
+      els.compareStrip.classList.add('hidden');
+      return;
+    }
+    els.compareStrip.innerHTML = '';
+    for (const row of sc.sources) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cmp-pill';
+      let targetFeed = 'auto';
+      if (row.kind === 'BROKER_LIVE' || row.kind === 'BROKER_MARK' || row.kind === 'FAST_TAPE' || row.kind === 'PUBLIC_SPOT') {
+        targetFeed = 'broker';
+      } else if (row.kind === 'PUBLIC_PERP') {
+        targetFeed = 'hyperliquid';
+      } else if (row.kind === 'LSE_HISTORICAL') {
+        targetFeed = 'lse';
+      } else if (row.kind === 'YAHOO_FEED') {
+        targetFeed = 'yahoo';
+      }
+      const bps = Number(row.delta_bps ?? 0);
+      const bpsSign = bps >= 0 ? '+' : '';
+      const bpsCls = row.status === 'MATCH' ? 'match' : row.status === 'BASIS_OFFSET' ? 'offset' : 'stale';
+      const statusSuffix = row.status === 'STALE_HISTORICAL' ? ' (hist)' : '';
+      btn.innerHTML =
+        `<span class="cmp-name">${row.source}</span>` +
+        `<span>${Number(row.price).toFixed(precision)}</span>` +
+        `<span class="cmp-bps ${bpsCls}">${bpsSign}${bps.toFixed(1)}bp${statusSuffix}</span>`;
+      btn.title = `Switch chart feed to ${targetFeed}`;
+      btn.addEventListener('click', () => {
+        void fetchChart({ source: targetFeed });
+      });
+      els.compareStrip.appendChild(btn);
+    }
+    els.compareStrip.classList.remove('hidden');
+  } catch {
+    els.compareStrip.classList.add('hidden');
   }
 }
 

@@ -52,6 +52,9 @@ from tradingmcp.core.services.chart_service import (
     get_chart_data,
     get_watchlist_quotes,
 )
+from tradingmcp.core.services.cross_source_service import audit_cross_source_prices
+from tradingmcp.core.services.openbb_service import get_openbb_macro_fundamentals
+from tradingmcp.core.services.capitol_trades_service import get_congress_trades
 from tradingmcp.core.utils.validators import (
     normalize_yahoo_symbol,
     yahoo_metal_futures,
@@ -67,11 +70,13 @@ mcp = FastMCP(
         "Market analysis tools for AI assistants. "
         "Interactive candlestick charts with indicators, smart-money flows, and "
         "backtest trade markers via trading_chart (Antigravity MCP App); "
-        "quotes and a global market snapshot for stocks, ETFs, indices, crypto, FX and "
-        "metals (Yahoo Finance); extended-hours prices and options chains for US stocks; "
-        "smart-money style analysis from price and volume history; strategy backtests "
-        "with walk-forward validation; licensed news and sentiment (Marketaux). "
-        "Tools: trading_chart, yahoo_price, market_snapshot, bitcoin_market_pulse, "
+        "cross-source price audit across brokers, Spot feeds, Yahoo Finance, and LSE Terminal "
+        "(cross_source_price_audit); OpenBB-compatible macro regime and fundamentals "
+        "(openbb_macro_fundamentals); US Congress stock disclosures (congress_trades); "
+        "quotes and global market snapshots (Yahoo Finance); extended-hours prices and options "
+        "chains for US stocks; smart-money analysis; strategy backtests; Marketaux news. "
+        "Tools: trading_chart, cross_source_price_audit, openbb_macro_fundamentals, "
+        "congress_trades, yahoo_price, market_snapshot, bitcoin_market_pulse, "
         "stock_extended_hours, stock_options_chain, stock_options_unusual_activity, "
         "smart_money_analysis, egx_smart_money_scanner, backtest_strategy, "
         "compare_strategies, walk_forward_backtest_strategy, market_sentiment, financial_news."
@@ -510,7 +515,7 @@ def trading_chart(
         strategy: Optional strategy backtest overlay: rsi | bollinger | macd | ema_cross |
             supertrend | donchian | rsi_pullback | keltner_breakout | triple_ema
         exchange: Optional exchange mapping (EGX -> .CA, BIST -> .IS, TADAWUL -> .SR)
-        source: Feed routing: auto (Spot for metals & intraday crypto) | spot | yahoo
+        source: Feed routing: auto (Broker/Spot) | broker | hyperliquid | lse | yahoo
     """
     try:
         return _chart_call_result(symbol, period, interval, indicators, strategy, exchange, source)
@@ -577,6 +582,137 @@ async def app_watchlist_quotes(symbols: Optional[list[str]] = None) -> CallToolR
             structuredContent={"quotes": [], "error": err},
             isError=True,
         )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Cross-Source Audit Loader",
+        readOnlyHint=True,
+        destructiveHint=False,
+        openWorldHint=True,
+    ),
+    meta={"ui": {"visibility": ["app"]}},
+)
+def app_cross_source_audit(symbol: str = "XAUUSD") -> CallToolResult:
+    """App-only loader returning live Broker, Spot, Hyperliquid, Yahoo, and LSE comparison rows."""
+    try:
+        data = audit_cross_source_prices(symbol)
+        summary = f"Cross-audit for {symbol}: ref {data.get('reference_price')} ({data.get('reference_source')})"
+        return CallToolResult(
+            content=[TextContent(type="text", text=summary)],
+            structuredContent=data,
+        )
+    except Exception as e:
+        err = exception_to_envelope(e, context="app_cross_source_audit")
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"Audit error: {err}")],
+            structuredContent={"ok": False, "sources": [], "error": err},
+            isError=True,
+        )
+
+
+# ── Cross-Source Audit, OpenBB Macro & Capitol Congress Tools ────────────────
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Cross-Source Price Audit",
+        readOnlyHint=True,
+        destructiveHint=False,
+        openWorldHint=True,
+    )
+)
+def cross_source_price_audit(symbol: str = "XAUUSD") -> dict:
+    """Reconcile live prices across active trading brokers, public Spot feeds, Yahoo Finance, and LSE Terminal.
+
+    Compares optional local MT5 broker heartbeats, Propr marks, and Hyperliquid WS tape
+    (configured via env vars) against public Swissquote BBO Spot, Hyperliquid candles,
+    Yahoo Finance, and archived LSE Terminal CSV datasets, reporting exact basis deltas
+    in USD/price and basis points (bps).
+
+    Args:
+        symbol: Symbol or pair to audit (e.g. XAUUSD, BTC-USD, ETH-USD, EURUSD, NVDA, AAPL)
+    """
+    try:
+        return audit_cross_source_prices(symbol)
+    except Exception as e:
+        return exception_to_envelope(e, context="cross_source_price_audit")
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="OpenBB Macro and Fundamentals",
+        readOnlyHint=True,
+        destructiveHint=False,
+        openWorldHint=True,
+    )
+)
+def openbb_macro_fundamentals(symbol: Optional[str] = None) -> dict:
+    """Cross-asset macro regime, Treasury rates, volatility term structure, and equity fundamentals.
+
+    Computes VIX/VIX3M term ratio, US5Y/US10Y/US30Y yields, DXY, HYG/LQD credit ratio,
+    Spot vs COMEX Gold basis, and rates-to-gold transmission using zero-key public feeds,
+    optionally merging equity fundamentals from a local or remote OpenBB Platform REST API
+    when TRADINGMCP_OPENBB_API_URL is set.
+
+    Args:
+        symbol: Optional ticker for equity quote and fundamental overview (e.g. NVDA, AAPL, MSFT)
+    """
+    try:
+        return get_openbb_macro_fundamentals(symbol)
+    except Exception as e:
+        return exception_to_envelope(e, context="openbb_macro_fundamentals")
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="US Congress Stock Trades",
+        readOnlyHint=True,
+        destructiveHint=False,
+        openWorldHint=True,
+    )
+)
+def congress_trades(
+    ticker: Optional[str] = None,
+    person: Optional[str] = None,
+    party: Optional[str] = None,
+    state: Optional[str] = None,
+    category: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    limit: int = 20,
+    recent: Optional[int] = None,
+) -> dict:
+    """Track US House Congressional stock disclosures via Capitol API (official PTR filings).
+
+    Queries https://api.capitol.crnicholson.com (or self-hosted TRADINGMCP_CAPITOL_API_URL)
+    for politician stock buys and sells, filing lag days, dollar ranges, and net flow bias.
+
+    Args:
+        ticker: Optional stock ticker (e.g. NVDA, AAPL, MSFT, META)
+        person: Optional member name filter (e.g. Pelosi)
+        party: Optional party filter (Democrat, Republican)
+        state: Optional 2-letter US state code (e.g. CA, TX)
+        category: Optional trade category (buy, sell, exchange, gift)
+        date_from: Optional start trade date (YYYY-MM-DD)
+        date_to: Optional end trade date (YYYY-MM-DD)
+        limit: Max rows to return (1 to 100, default 20)
+        recent: Optional shortcut for N most recently filed disclosures (1 to 100)
+    """
+    try:
+        return get_congress_trades(
+            ticker=ticker,
+            person=person,
+            party=party,
+            state=state,
+            category=category,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+            recent=recent,
+        )
+    except Exception as e:
+        return exception_to_envelope(e, context="congress_trades")
 
 
 # ── Health endpoint (streamable-http transport) ───────────────────────────────

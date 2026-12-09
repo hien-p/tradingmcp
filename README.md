@@ -6,15 +6,16 @@
 
 ## Antigravity MCP App & Plugin
 
-1. **Interactive Chart Tool (`trading_chart`)**: Renders live candlesticks, volume, EMA 20/50, SMA 200, Bollinger Bands, Supertrend, Donchian Channels, RSI, MACD, Smart Money decomposition, and strategy backtest buy/sell markers directly inside Antigravity (inline conversation view, side pane `Trading Chart`, and sidebar `TradingMCP`).
-2. **Plugin Install**:
+1. **Interactive Chart Tool (`trading_chart`)**: Renders live candlesticks, volume, EMA 20/50, SMA 200, Bollinger Bands, Supertrend, Donchian Channels, RSI, MACD, Smart Money decomposition, and strategy backtest buy/sell markers directly inside Antigravity (inline conversation view, side pane `Trading Chart`, and sidebar `TradingMCP`). Includes a live Cross Source Comparison strip and selectable feeds (`Auto (Broker/Spot)`, `Broker Spot-Aligned`, `Hyperliquid (xyz:GOLD)`, `LSE Terminal`, and `Yahoo Finance`) across `5m` to `1wk` (including `4h`).
+2. **Cross Source Audit, OpenBB Macro & US Congress Tracking**: Includes `cross_source_price_audit` (reconciles optional local MT5 brokers, Propr marks, Fast Tape, Swissquote Spot, Hyperliquid, Yahoo Finance, and LSE Terminal CSVs), `openbb_macro_fundamentals` (VIX term structure, Treasury yields, DXY, credit spread, Spot vs COMEX Gold basis, plus optional `TRADINGMCP_OPENBB_API_URL` REST bridge), and `congress_trades` (official US House PTR filings via `capitol-api`).
+3. **Plugin Install**:
    ```bash
    git clone https://github.com/hien-p/tradingmcp.git /Volumes/Dev/tradingmcp
    cd /Volumes/Dev/tradingmcp && uv sync --python 3.12
    cd /Volumes/Dev/tradingmcp/ui && npm install && npm run build
    ln -sfn /Volumes/Dev/tradingmcp/antigravity-plugin ~/.gemini/config/plugins/tradingmcp
    ```
-3. **Zero External CDN**: The chart bundle compiles into a single self-contained HTML file (`src/tradingmcp/ui/chart_app.html`) and fetches live market data through app-only MCP tools (`app_chart_data`, `app_watchlist_quotes`).
+4. **Zero External CDN & Optional Local Env**: The chart bundle compiles into a single self-contained HTML file (`src/tradingmcp/ui/chart_app.html`). Optional local broker and LSE dataset environment variables can be placed outside the repo in `~/.config/tradingmcp/env`.
 
 <p align="center">
   <a href="https://github.com/atilaahmettaner/tradingmcp/blob/main/assets/tradingmcp-film-15.mp4"><img src="https://raw.githubusercontent.com/atilaahmettaner/tradingmcp/main/assets/tradingmcp-film-15.webp" width="820" alt="15-second product film: an AI is asked 'What did the market do today?', a market board assembles, Ethereum is marked as the day's top mover and its daily chart with Bollinger Bands is drawn in the chat — TradingMCP, the hosted version of this server" /></a>

@@ -3,6 +3,13 @@ set -euo pipefail
 
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
+if [ -f "$HOME/.config/tradingmcp/env" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$HOME/.config/tradingmcp/env"
+  set +a
+fi
+
 SOURCE="${BASH_SOURCE[0]}"
 while [ -L "$SOURCE" ]; do
   DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
