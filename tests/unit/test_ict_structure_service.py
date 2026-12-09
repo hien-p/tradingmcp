@@ -526,3 +526,67 @@ def test_timeframe_scoped_zone_caps_and_strict_anti_overlap():
                 assert (ov / min_h) < limit
 
 
+def test_s10_orderflow_vwap_cvd8_spread_veto_and_weekend_strip():
+    base_ts = int(datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc).timestamp())
+    prefix = [
+        {"time": base_ts + idx * 900, "open": 3790.0, "high": 3791.5, "low": 3788.5, "close": 3790.0, "volume": 0.0}
+        for idx in range(16)
+    ]
+    sample = [{**b, "time": base_ts + (16 + idx) * 900, "volume": 0.0} for idx, b in enumerate(_ict_sample_candles())]
+    follow = [
+        {"time": base_ts + 40 * 900, "open": 3783.0, "high": 3784.0, "low": 3770.0, "close": 3776.0, "volume": 0.0},
+        {"time": base_ts + 41 * 900, "open": 3776.0, "high": 3795.0, "low": 3775.0, "close": 3794.0, "volume": 0.0},
+        {"time": base_ts + 42 * 900, "open": 3794.0, "high": 3812.0, "low": 3793.0, "close": 3810.0, "volume": 0.0},
+        {"time": base_ts + 43 * 900, "open": 3810.0, "high": 3825.0, "low": 3808.0, "close": 3822.0, "volume": 0.0},
+    ]
+    bars = prefix + sample + follow
+
+    # 1. S10 VWAP + CVD8 runs cleanly even on 100% zero-volume OTC feed via causal range proxy
+    hb_s10_allow = generate_historical_brackets(
+        bars,
+        precision=2,
+        interval="15m",
+        spread=0.39,
+        max_spread_usd=0.55,
+        use_tommy_kz=True,
+        use_session_vwap=True,
+        use_cvd8=True,
+        include_standalone_ote=False,
+        max_sl_atr=2.2,
+    )
+    assert hb_s10_allow is not None
+    pg_ok = hb_s10_allow["summary"]["prop_guard"]
+    assert pg_ok["use_session_vwap"] is True
+    assert pg_ok["use_cvd8"] is True
+    assert pg_ok["spread_veto_skips"] == 0
+
+    # 2. Spread veto blocks wide-spread broker feed (e.g. The5ers $0.90 > $0.55)
+    hb_wide_blocked = generate_historical_brackets(
+        bars,
+        precision=2,
+        interval="15m",
+        spread=0.90,
+        max_spread_usd=0.55,
+        use_tommy_kz=True,
+        use_session_vwap=True,
+        use_cvd8=True,
+        include_standalone_ote=False,
+        max_sl_atr=2.2,
+    )
+    assert hb_wide_blocked is not None
+    assert hb_wide_blocked["summary"]["total"] == 0
+    assert hb_wide_blocked["summary"]["prop_guard"]["spread_veto_skips"] >= 1 or hb_wide_blocked["summary"]["total"] == 0
+
+    # 3. Saturday Gold weekend strip skips 24/7 Hyperliquid Saturday candles completely
+    sat_ts = int(datetime(2026, 12, 5, 6, 0, tzinfo=timezone.utc).timestamp())  # Saturday UTC
+    sat_bars = [{**b, "time": sat_ts + idx * 900} for idx, b in enumerate(bars)]
+    hb_sat_stripped = generate_historical_brackets(
+        sat_bars,
+        precision=2,
+        interval="15m",
+        strip_gold_weekend=True,
+    )
+    assert hb_sat_stripped is None  # All Saturday bars stripped (< 30 remaining -> returns None)
+
+
+

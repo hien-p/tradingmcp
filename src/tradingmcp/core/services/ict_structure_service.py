@@ -1168,6 +1168,20 @@ def _classify_po3_narrative(
     }
 
 
+def _is_gold_weekend_closed(ts_sec: int) -> bool:
+    """Return True when TradFi FX/Gold Spot markets are closed for the weekend (UTC)."""
+    dt = datetime.fromtimestamp(int(ts_sec), tz=timezone.utc)
+    wd = dt.weekday()
+    if wd == 5:
+        return True
+    if wd == 4 and dt.hour >= 22:
+        return True
+    if wd == 6:
+        reopen_hour = 21 if 3 <= dt.month <= 10 else 22
+        return dt.hour < reopen_hour
+    return False
+
+
 def _default_friction(ref_price: float) -> tuple[float, float, float]:
     """Return realistic default (spread, slippage, commission_rt) in quote price units."""
     p = abs(float(ref_price))
@@ -1203,8 +1217,20 @@ def generate_historical_brackets(
     use_po3_bias: bool = False,
     use_cbdr_std_target: bool = False,
     require_body_mss: bool = False,
+    use_session_vwap: bool = False,
+    use_cvd8: bool = False,
+    strip_gold_weekend: bool = False,
+    max_spread_usd: Optional[float] = None,
 ) -> Optional[dict[str, Any]]:
-    """Causally scan OHLCV history for ICT Playbook setups with Bid/Ask friction, Prop Guards, and curriculum ablations."""
+    """Causally scan OHLCV history for ICT Playbook setups with Bid/Ask friction, Prop Guards, Orderflow (VWAP/CVD8), and curriculum ablations."""
+    weekend_bars_skipped = 0
+    if strip_gold_weekend and candles:
+        ref_px = abs(float(candles[-1]["close"]))
+        if 1500.0 <= ref_px <= 6000.0:
+            filtered_candles = [b for b in candles if not _is_gold_weekend_closed(int(b["time"]))]
+            weekend_bars_skipped = len(candles) - len(filtered_candles)
+            candles = filtered_candles
+
     if len(candles) < 30:
         return None
 
@@ -1221,6 +1247,23 @@ def generate_historical_brackets(
     eff_slippage = def_slippage if slippage is None else max(0.0, float(slippage))
     eff_comm = def_comm if commission_rt is None else max(0.0, float(commission_rt))
 
+    vols_raw = [float(b.get("volume") or 0.0) for b in candles]
+    zero_vol_frac = sum(1 for v in vols_raw if v <= 0.0) / max(1, len(vols_raw))
+    use_range_proxy = zero_vol_frac > 0.20
+    bar_acts = [
+        max(1e-6, (2.0 * max(0.0, highs[idx_v] - lows[idx_v]) - abs(closes[idx_v] - float(candles[idx_v]["open"]))))
+        if (use_range_proxy or vols_raw[idx_v] <= 0.0)
+        else max(1e-6, vols_raw[idx_v])
+        for idx_v in range(len(candles))
+    ]
+    cvd8_vals: list[float] = []
+    delta_hist: list[float] = []
+    for idx_d in range(len(candles)):
+        rng_d = max(1e-6, highs[idx_d] - lows[idx_d])
+        clv_d = ((closes[idx_d] - lows[idx_d]) - (highs[idx_d] - closes[idx_d])) / rng_d
+        delta_hist.append(clv_d * bar_acts[idx_d])
+        cvd8_vals.append(sum(delta_hist[max(0, idx_d - 7):idx_d + 1]))
+
     phantom_fills_filtered = 0
     overlap_skips = 0
     gap_sl_events = 0
@@ -1231,6 +1274,7 @@ def generate_historical_brackets(
     sl_cap_skips = 0
     daily_trade_cap_skips = 0
     checklist_skips = 0
+    spread_veto_skips = 0
     seen_idem_keys: set[str] = set()
     day_sl_counts: dict[str, int] = {}
     day_trade_counts: dict[str, int] = {}
@@ -1274,6 +1318,8 @@ def generate_historical_brackets(
     cur_hi, cur_lo = -1.0, 1e12
     prev_pdh: Optional[float] = None
     prev_pdl: Optional[float] = None
+    cum_pv = 0.0
+    cum_v = 0.0
 
     m0_day = ""
     cur_m0_open: Optional[float] = None
@@ -1317,13 +1363,20 @@ def generate_historical_brackets(
     for idx_b, b in enumerate(candles):
         dt_utc = datetime.fromtimestamp(int(b["time"]), tz=timezone.utc)
         d_str = _ict_trading_day(int(b["time"]))
+        tp_bar = (float(b["high"]) + float(b["low"]) + float(b["close"])) / 3.0
+        act_b = bar_acts[idx_b]
         if cur_day and d_str != cur_day:
             prev_pdh, prev_pdl = cur_hi, cur_lo
             cur_hi, cur_lo = float(b["high"]), float(b["low"])
+            cum_pv = tp_bar * act_b
+            cum_v = act_b
         else:
             cur_hi = max(cur_hi, float(b["high"])) if cur_hi >= 0 else float(b["high"])
             cur_lo = min(cur_lo, float(b["low"])) if cur_lo < 1e11 else float(b["low"])
+            cum_pv += tp_bar * act_b
+            cum_v += act_b
         cur_day = d_str
+        session_vwap = cum_pv / max(1e-9, cum_v)
 
         ny_dt = dt_utc.astimezone(ny_tz)
         hr, mn = ny_dt.hour, ny_dt.minute
@@ -1410,6 +1463,8 @@ def generate_historical_brackets(
             "cbdr_lo": done_cbdr_lo,
             "midnight_open": cur_m0_open,
             "dealing_eq": dealing_eq,
+            "session_vwap": session_vwap,
+            "cvd8": cvd8_vals[idx_b],
             "in_kz": (in_tommy_kz if use_tommy_kz else (in_london_kz or in_ny_am_kz or in_ny_pm_kz)) if intraday else True,
             "in_aplus_kz": in_tommy_kz if use_tommy_kz else in_aplus_kz,
             "in_sb_am": in_sb_am if intraday else False,
@@ -1718,6 +1773,15 @@ def generate_historical_brackets(
 
         side = chosen["side"]
         model = chosen["model"]
+        if max_spread_usd is not None and eff_spread > float(max_spread_usd):
+            spread_veto_skips += 1
+            continue
+        if use_cvd8 and ((side == "LONG" and float(ctx["cvd8"]) <= 0.0) or (side == "SHORT" and float(ctx["cvd8"]) >= 0.0)):
+            checklist_skips += 1
+            continue
+        if use_session_vwap and ((side == "LONG" and cur_close < float(ctx["session_vwap"])) or (side == "SHORT" and cur_close > float(ctx["session_vwap"]))):
+            checklist_skips += 1
+            continue
         if strict_ict_checklist:
             h1_i = bisect.bisect_right(h1_cts, int(cur["time"])) - 1
             h1_bias = 0
@@ -2102,6 +2166,12 @@ def generate_historical_brackets(
             "use_po3_bias": bool(use_po3_bias),
             "use_cbdr_std_target": bool(use_cbdr_std_target),
             "require_body_mss": bool(require_body_mss),
+            "use_session_vwap": bool(use_session_vwap),
+            "use_cvd8": bool(use_cvd8),
+            "strip_gold_weekend": bool(strip_gold_weekend),
+            "max_spread_usd": max_spread_usd,
+            "weekend_bars_skipped": weekend_bars_skipped,
+            "spread_veto_skips": spread_veto_skips,
         },
     }
     return {
