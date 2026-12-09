@@ -47,6 +47,7 @@ from tradingmcp.core.services.spot_feed_service import (
     align_candles_to_spot,
     back_adjust_futures_rollover,
     fetch_hyperliquid_candles,
+    fetch_optional_mt5_bridge_candles,
     fetch_swissquote_spot,
     read_optional_mt5_spot,
     resolve_crypto_hl_coin,
@@ -539,6 +540,62 @@ def get_chart_data(
                 f"No LSE Terminal CSV dataset found for {raw_upper!r}. Set TRADINGMCP_LSE_DATA_DIR or switch Feed to Auto (Broker/Spot).",
             )
 
+    # 1b. Priority 1: Live MT5 Broker 0-delay OHLCV when local bridge env is configured
+    if not all_candles and eff_source in {"auto", "broker", "spot"} and (metal_spec is not None or fx_sq is not None):
+        mt5_pair = metal_spec.pair_key if metal_spec is not None else raw_upper.replace("=X", "").replace("/", "")
+        mt5_prec = metal_spec.precision if metal_spec is not None else (fx_sq[1] if fx_sq is not None else None)
+        mt5_res = fetch_optional_mt5_bridge_candles(
+            mt5_pair,
+            interval=eff_interval,
+            period=requested_period,
+            precision=mt5_prec,
+        )
+        if mt5_res and len(mt5_res["candles"]) >= 10:
+            eff_period = requested_period
+            all_candles = mt5_res["candles"]
+            precision = mt5_res["precision"]
+            out_symbol = display_symbol
+            out_exchange = "BROKER"
+            data_source = mt5_res["source"]
+
+    # 1c. Priority 2: 0-delay live Hyperliquid Spot-aligned candles for Spot metals when no MT5 bridge
+    if (
+        not all_candles
+        and eff_source in {"auto", "broker", "spot"}
+        and metal_spec is not None
+        and eff_interval in {"5m", "15m", "30m", "1h", "4h", "1d"}
+        and requested_period in {"1d", "5d", "1mo", "3mo", "6mo"}
+    ):
+        hl_p, hl_note = _clamp_period_for_interval(requested_period, eff_interval, using_hl=True)
+        hl_res = fetch_hyperliquid_candles(
+            metal_spec.hl_coin,
+            interval=eff_interval,
+            period=hl_p,
+            precision=metal_spec.precision,
+        )
+        if hl_res and len(hl_res["candles"]) >= 10:
+            eff_period = hl_p
+            if hl_note:
+                notes.append(hl_note)
+            all_candles = hl_res["candles"]
+            precision = hl_res["precision"]
+            out_symbol = display_symbol
+            out_exchange = "SPOT"
+            if live_spot_quote:
+                all_candles, offset = align_candles_to_spot(
+                    all_candles,
+                    live_spot_quote["mid"],
+                    precision,
+                    max_rel_gap=0.02,
+                )
+                data_source = f"Spot-Aligned Live ({live_spot_quote['source']})"
+                if abs(offset) > 0:
+                    notes.append(
+                        f"0-delay {metal_spec.hl_coin} aligned by {offset:+.{precision}f} USD to match {live_spot_quote['source']}."
+                    )
+            else:
+                data_source = hl_res["source"]
+
     # 2. Explicit Hyperliquid perp/spot candles (strictly opt-in via source='hyperliquid')
     if not all_candles and eff_source == "hyperliquid":
         hl_target = metal_spec.hl_coin if metal_spec else crypto_coin
@@ -615,19 +672,36 @@ def get_chart_data(
                     notes.append(f"Back-adjusted {roll_count} futures contract rollover step(s).")
 
             # Align spot metals or FX to live Broker / Swissquote Spot when in auto/broker/spot mode
+            stale_limit = 360.0 if eff_interval in {"5m", "15m", "30m"} else None
             if metal_spec is not None and eff_source in {"auto", "broker", "spot"}:
                 if live_spot_quote:
-                    all_candles, offset = align_candles_to_spot(all_candles, live_spot_quote["mid"], precision)
+                    all_candles, offset = align_candles_to_spot(
+                        all_candles,
+                        live_spot_quote["mid"],
+                        precision,
+                        max_age_sec=stale_limit,
+                    )
                     out_symbol = display_symbol
                     out_exchange = "SPOT"
                     data_source = f"Broker Spot-Aligned ({live_spot_quote['source']})"
-                    notes.append(
-                        f"Aligned {yahoo_symbol} by {offset:+.{precision}f} USD to match {live_spot_quote['source']}."
-                    )
+                    if abs(offset) > 0:
+                        notes.append(
+                            f"Aligned {yahoo_symbol} by {offset:+.{precision}f} USD to match {live_spot_quote['source']}."
+                        )
+                    elif abs(float(live_spot_quote["mid"]) - float(all_candles[-1]["close"])) / float(live_spot_quote["mid"]) > 0.005:
+                        notes.append(
+                            f"{yahoo_symbol} feed is delayed vs live {live_spot_quote['source']} ({live_spot_quote['mid']:.{precision}f}); switch to Live Broker or Hyperliquid."
+                        )
                 elif metal_note:
                     notes.append(metal_note)
             elif fx_sq is not None and eff_source in {"auto", "broker", "spot"} and live_spot_quote:
-                all_candles, offset = align_candles_to_spot(all_candles, live_spot_quote["mid"], precision, min_rel_gap=0.0002)
+                all_candles, offset = align_candles_to_spot(
+                    all_candles,
+                    live_spot_quote["mid"],
+                    precision,
+                    min_rel_gap=0.0002,
+                    max_age_sec=stale_limit,
+                )
                 if abs(offset) > 0:
                     data_source = f"Broker Spot-Aligned ({live_spot_quote['source']})"
             elif metal_note:

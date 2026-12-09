@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import statistics
 import time
 import urllib.request
@@ -279,6 +280,163 @@ def read_optional_mt5_spot(pair_key: str, max_age_sec: float = 60.0) -> Optional
     return None
 
 
+_MT5_TIMEFRAMES: dict[str, tuple[str, int]] = {
+    "5m": ("M5", 5),
+    "15m": ("M15", 15),
+    "30m": ("M30", 30),
+    "1h": ("H1", 60),
+    "4h": ("H4", 240),
+    "1d": ("D1", 1440),
+    "1wk": ("W1", 10080),
+}
+_PERIOD_BAR_HOURS: dict[str, int] = {
+    "1d": 24,
+    "5d": 120,
+    "1mo": 24 * 23,
+    "3mo": 24 * 66,
+    "6mo": 24 * 130,
+    "1y": 24 * 252,
+    "2y": 24 * 504,
+    "5y": 24 * 1260,
+}
+
+
+def fetch_optional_mt5_bridge_candles(
+    pair_key: str,
+    interval: str = "5m",
+    period: str = "5d",
+    precision: Optional[int] = None,
+    timeout_sec: float = 2.5,
+) -> Optional[dict[str, Any]]:
+    """Fetch 0-delay live OHLCV bars from an optional local MT5 TCP bridge when configured."""
+    raw_port = os.environ.get("TRADINGMCP_MT5_BRIDGE_PORT", "").strip()
+    if not raw_port:
+        return None
+    try:
+        port = int(raw_port)
+    except ValueError:
+        return None
+
+    token = os.environ.get("TRADINGMCP_MT5_BRIDGE_TOKEN", "").strip()
+    if not token:
+        token_file = os.environ.get("TRADINGMCP_MT5_BRIDGE_TOKEN_FILE", "").strip()
+        if not token_file or not os.path.isfile(token_file):
+            return None
+        try:
+            with open(token_file, "r", encoding="utf-8") as fh:
+                token = fh.read().strip()
+        except Exception:
+            return None
+    if not token:
+        return None
+
+    host = os.environ.get("TRADINGMCP_MT5_BRIDGE_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    label = os.environ.get("TRADINGMCP_MT5_BRIDGE_LABEL", "MT5 Broker").strip() or "MT5 Broker"
+    tf_spec = _MT5_TIMEFRAMES.get(interval)
+    if not tf_spec:
+        return None
+    tf_name, tf_mins = tf_spec
+    total_mins = _PERIOD_BAR_HOURS.get(period, 120) * 60
+    count = max(60, min(600, total_mins // tf_mins))
+
+    payload = json.dumps({
+        "id": 1,
+        "token": token,
+        "method": "copy_rates_from_pos",
+        "params": {
+            "symbol": (pair_key or "").strip().upper(),
+            "timeframe": tf_name,
+            "start_pos": 0,
+            "count": count,
+        },
+    }) + "\n"
+
+    try:
+        with socket.create_connection((host, port), timeout=timeout_sec) as sock:
+            sock.settimeout(timeout_sec)
+            sock.sendall(payload.encode("utf-8"))
+            chunks: list[bytes] = []
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+                if b"\n" in data:
+                    break
+        raw_line = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8")
+        resp = json.loads(raw_line)
+    except Exception:
+        return None
+
+    if not isinstance(resp, dict) or not resp.get("ok"):
+        return None
+    rows = resp.get("result")
+    if not isinstance(rows, list) or not rows:
+        return None
+
+    dedup_raw: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        t_raw = row.get("time")
+        o, h, l, c = row.get("open"), row.get("high"), row.get("low"), row.get("close")
+        if t_raw is None or None in (o, h, l, c):
+            continue
+        ts = int(t_raw)
+        if ts <= 0:
+            continue
+        vol = row.get("tick_volume") or row.get("real_volume") or 0.0
+        dedup_raw[ts] = {
+            "time": ts,
+            "open": float(o),
+            "high": float(h),
+            "low": float(l),
+            "close": float(c),
+            "volume": float(vol),
+        }
+
+    ordered = [dedup_raw[t] for t in sorted(dedup_raw)]
+    if not ordered:
+        return None
+
+    # Normalize broker server local timezone (e.g. UTC+1 / UTC+2 / UTC+3) to true UTC
+    tz_offset = 0
+    env_tz = os.environ.get("TRADINGMCP_MT5_TZ_OFFSET_SEC", "").strip()
+    if env_tz:
+        try:
+            tz_offset = int(env_tz)
+        except ValueError:
+            tz_offset = 0
+    elif interval in {"5m", "15m", "30m", "1h", "4h"}:
+        delta = ordered[-1]["time"] - int(time.time())
+        if 1800 <= abs(delta) <= 14 * 3600:
+            tz_offset = int(round(delta / 3600.0) * 3600)
+
+    if precision is not None:
+        out_prec = precision
+    else:
+        ref = ordered[-1]["close"]
+        out_prec = 2 if ref >= 100.0 else (3 if ref >= 20.0 else 5)
+
+    candles: list[dict[str, Any]] = []
+    for b in ordered:
+        candles.append({
+            "time": b["time"] - tz_offset,
+            "open": round(b["open"], out_prec),
+            "high": round(b["high"], out_prec),
+            "low": round(b["low"], out_prec),
+            "close": round(b["close"], out_prec),
+            "volume": round(b["volume"], 2),
+        })
+
+    return {
+        "candles": candles,
+        "precision": out_prec,
+        "source": f"{label} (Live OHLCV)",
+        "tz_offset_sec": tz_offset,
+    }
+
+
 def back_adjust_futures_rollover(candles: list[dict[str, Any]], precision: int = 2) -> tuple[list[dict[str, Any]], int]:
     """Strip continuous-futures rollover step discontinuities (e.g., GC=F contract roll jumps)."""
     if len(candles) < 10:
@@ -298,7 +456,12 @@ def back_adjust_futures_rollover(candles: list[dict[str, Any]], precision: int =
         med_range = max(prev["close"] * 0.0008, statistics.median(ranges) if ranges else 0.0)
         gap = cur["open"] - prev["close"]
         min_gap_thr = max(med_range * 4.2, prev["close"] * 0.0055)
-        if abs(gap) < min_gap_thr:
+        cur_range = abs(cur["high"] - cur["low"])
+        bar_dt = abs(int(cur["time"]) - int(prev["time"]))
+        # Ignore sharp intraday news crash candles; rollover steps open with small bar range across boundaries
+        if abs(gap) < min_gap_thr or cur_range > abs(gap) * 0.45:
+            continue
+        if bar_dt < 2700 and abs(gap) < prev["close"] * 0.008:
             continue
 
         post = bars[i + 1:min(len(bars), i + 5)]
@@ -329,6 +492,8 @@ def align_candles_to_spot(
     precision: int = 2,
     min_rel_gap: float = 0.0003,
     max_rel_gap: float = 0.045,
+    max_age_sec: Optional[float] = None,
+    now_ts: Optional[int] = None,
 ) -> tuple[list[dict[str, Any]], float]:
     """Uniformly align OHLC bars to a live Spot reference quote while preserving bar-to-bar moves."""
     if not candles or ref_spot <= 0:
@@ -342,6 +507,13 @@ def align_candles_to_spot(
     rel_gap = abs(offset) / float(ref_spot)
     if rel_gap < min_rel_gap or rel_gap > max_rel_gap:
         return [dict(b) for b in candles], 0.0
+
+    if max_age_sec is not None:
+        ref_now = int(time.time()) if now_ts is None else int(now_ts)
+        bar_age = ref_now - int(candles[-1]["time"])
+        if bar_age > max_age_sec and rel_gap > 0.005:
+            # Feed is delayed during a volatile move; avoid warping history by stale lag
+            return [dict(b) for b in candles], 0.0
 
     shifted: list[dict[str, Any]] = []
     for bar in candles:

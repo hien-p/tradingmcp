@@ -74,3 +74,96 @@ def test_read_optional_mt5_spot_reads_only_when_env_set(tmp_path, monkeypatch):
     assert quote["bid"] == 3776.9
     assert quote["ask"] == 3777.3
     assert quote["source"] == "MT5:ftmo-exam"
+
+
+def test_back_adjust_futures_rollover_ignores_intraday_crash_candle():
+    base_ts = 1700000000
+    bars = []
+    price = 3780.0
+    for i in range(18):
+        bars.append({
+            "time": base_ts + i * 300,
+            "open": price,
+            "high": price + 2.0,
+            "low": price - 2.0,
+            "close": price + 0.3,
+            "volume": 500.0,
+        })
+    # Sudden 5m news dump bar: open jumps/drops slightly, huge 36-point wick range
+    bars.append({
+        "time": base_ts + 18 * 300,
+        "open": 3748.0,
+        "high": 3782.0,
+        "low": 3722.0,
+        "close": 3724.0,
+        "volume": 4000.0,
+    })
+    for j in range(1, 5):
+        bars.append({
+            "time": base_ts + (18 + j) * 300,
+            "open": 3724.0,
+            "high": 3727.0,
+            "low": 3721.0,
+            "close": 3725.0,
+            "volume": 800.0,
+        })
+    out, rolls = spot_feed_service.back_adjust_futures_rollover(bars, precision=2)
+    assert rolls == 0
+    assert out[-1]["close"] == 3725.0
+
+
+def test_fetch_optional_mt5_bridge_candles_normalizes_server_timezone(tmp_path, monkeypatch):
+    import socket
+    import threading
+    import time
+
+    monkeypatch.delenv("TRADINGMCP_MT5_BRIDGE_PORT", raising=False)
+    assert spot_feed_service.fetch_optional_mt5_bridge_candles("XAUUSD") is None
+
+    now_utc = int(time.time())
+    server_offset = 3600  # Simulate broker server UTC+1
+    rows = [
+        {
+            "time": (now_utc - (10 - i) * 300) + server_offset,
+            "open": 3730.0 + i,
+            "high": 3732.0 + i,
+            "low": 3728.0 + i,
+            "close": 3731.0 + i,
+            "tick_volume": 1200 + i,
+        }
+        for i in range(10)
+    ]
+
+    tok_file = tmp_path / "mt5.token"
+    tok_file.write_text("test-secret-token\n", encoding="utf-8")
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def _serve():
+        conn, _ = srv.accept()
+        with conn:
+            req_line = conn.recv(4096).decode("utf-8").strip()
+            req = json.loads(req_line)
+            assert req["token"] == "test-secret-token"
+            assert req["method"] == "copy_rates_from_pos"
+            resp = json.dumps({"ok": True, "result": rows}) + "\n"
+            conn.sendall(resp.encode("utf-8"))
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+
+    try:
+        monkeypatch.setenv("TRADINGMCP_MT5_BRIDGE_PORT", str(port))
+        monkeypatch.setenv("TRADINGMCP_MT5_BRIDGE_TOKEN_FILE", str(tok_file))
+        monkeypatch.setenv("TRADINGMCP_MT5_BRIDGE_LABEL", "MT5:TestBroker")
+        res = spot_feed_service.fetch_optional_mt5_bridge_candles("XAUUSD", interval="5m", period="5d", precision=2)
+        assert res is not None
+        assert res["tz_offset_sec"] == 3600
+        assert res["source"] == "MT5:TestBroker (Live OHLCV)"
+        assert len(res["candles"]) == 10
+        assert abs(res["candles"][-1]["time"] - now_utc) <= 310
+    finally:
+        srv.close()
