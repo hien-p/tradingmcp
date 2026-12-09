@@ -14,6 +14,7 @@ playbook:
 """
 from __future__ import annotations
 
+import bisect
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, Union
@@ -1027,8 +1028,12 @@ def generate_historical_brackets(
     friday_flatten: bool = True,
     risk_pct: float = 0.5,
     initial_capital: float = 10_000.0,
+    include_standalone_ote: bool = True,
+    max_sl_usd: Optional[float] = None,
+    max_trades_per_day: int = 0,
+    strict_ict_checklist: bool = False,
 ) -> Optional[dict[str, Any]]:
-    """Causally scan OHLCV history for 4 GTrader Playbook A+ setups with Bid/Ask spread, friction, Prop Guards, and SL-before-TP audit."""
+    """Causally scan OHLCV history for 4 GTrader Playbook A+ setups with Bid/Ask spread, friction, Prop Guards, Checklist v2 filters, and SL-before-TP audit."""
     if len(candles) < 30:
         return None
 
@@ -1052,13 +1057,44 @@ def generate_historical_brackets(
     daily_sl_skips = 0
     friday_flattens = 0
     duplicate_blocked = 0
+    sl_cap_skips = 0
+    daily_trade_cap_skips = 0
+    checklist_skips = 0
     seen_idem_keys: set[str] = set()
     day_sl_counts: dict[str, int] = {}
+    day_trade_counts: dict[str, int] = {}
     equity = max(100.0, float(initial_capital))
     peak_equity = equity
     max_dd_pct = 0.0
 
-    # 1. Precompute causal EST Killzone / Pre-market / 17:00 EST PDH / PDL snapshots per bar index
+    # Precompute causal H1 EMA20/EMA50 series using strictly completed prior H1 candles
+    h1_buckets: list[tuple[int, float]] = []
+    cur_hb = -1
+    cur_hc = 0.0
+    for b in candles:
+        hb = (int(b["time"]) // 3600) * 3600
+        if hb != cur_hb:
+            if cur_hb >= 0:
+                h1_buckets.append((cur_hb + 3600, cur_hc))
+            cur_hb = hb
+        cur_hc = float(b["close"])
+    if cur_hb >= 0:
+        h1_buckets.append((cur_hb + 3600, cur_hc))
+    h1_cts = [x[0] for x in h1_buckets]
+    h1_cls = [x[1] for x in h1_buckets]
+    h1_e20: list[float] = []
+    h1_e50: list[float] = []
+    if h1_cls:
+        e20_cur = h1_cls[0]
+        e50_cur = h1_cls[0]
+        k20, k50 = 2.0 / 21.0, 2.0 / 51.0
+        for hc_val in h1_cls:
+            e20_cur = hc_val * k20 + e20_cur * (1.0 - k20)
+            e50_cur = hc_val * k50 + e50_cur * (1.0 - k50)
+            h1_e20.append(e20_cur)
+            h1_e50.append(e50_cur)
+
+    # 1. Precompute causal EST Killzone / Pre-market / Midnight Open / Eq 50% / 17:00 EST PDH / PDL per bar
     ny_tz = _NY_TZ
     intraday = interval in {"5m", "15m", "30m", "1h"}
     bar_ctx: list[dict[str, Any]] = []
@@ -1067,6 +1103,9 @@ def generate_historical_brackets(
     cur_hi, cur_lo = -1.0, 1e12
     prev_pdh: Optional[float] = None
     prev_pdl: Optional[float] = None
+
+    m0_day = ""
+    cur_m0_open: Optional[float] = None
 
     asia_day = ""
     asia_hi, asia_lo = -1.0, 1e12
@@ -1083,7 +1122,7 @@ def generate_historical_brackets(
     done_pm_hi: Optional[float] = None
     done_pm_lo: Optional[float] = None
 
-    for b in candles:
+    for idx_b, b in enumerate(candles):
         dt_utc = datetime.fromtimestamp(int(b["time"]), tz=timezone.utc)
         d_str = _ict_trading_day(int(b["time"]))
         if cur_day and d_str != cur_day:
@@ -1097,6 +1136,10 @@ def generate_historical_brackets(
         ny_dt = dt_utc.astimezone(ny_tz)
         hr, mn = ny_dt.hour, ny_dt.minute
         ny_day = ny_dt.strftime("%Y-%m-%d")
+
+        if ny_day != m0_day:
+            m0_day = ny_day
+            cur_m0_open = float(b["open"])
 
         if hr >= 19:
             t_day = (ny_dt + timedelta(days=1)).strftime("%Y-%m-%d")
@@ -1132,7 +1175,10 @@ def generate_historical_brackets(
         in_london_kz = 2 <= hr < 6 or (hr == 5 and mn <= 30)
         in_ny_am_kz = (8 <= hr < 12) or (hr == 11 and mn <= 30)
         in_ny_pm_kz = (hr == 13 and mn >= 30) or (14 <= hr < 16)
+        in_aplus_kz = ((2 <= hr < 5) or (8 <= hr < 11) or (hr == 13 and mn >= 30) or (14 <= hr < 15)) if intraday else True
         in_venom_win = ((hr == 9 and mn >= 30) or (10 <= hr <= 12)) and pm_day == ny_day and done_pm_hi is not None
+        eq_start = max(0, idx_b - 48)
+        dealing_eq = (max(highs[eq_start:idx_b + 1]) + min(lows[eq_start:idx_b + 1])) * 0.5
 
         bar_ctx.append({
             "pdh": prev_pdh,
@@ -1143,7 +1189,10 @@ def generate_historical_brackets(
             "lon_lo": done_lon_lo,
             "pm_hi": done_pm_hi if pm_day == ny_day else None,
             "pm_lo": done_pm_lo if pm_day == ny_day else None,
+            "midnight_open": cur_m0_open,
+            "dealing_eq": dealing_eq,
             "in_kz": (in_london_kz or in_ny_am_kz or in_ny_pm_kz) if intraday else True,
+            "in_aplus_kz": in_aplus_kz,
             "in_venom": in_venom_win if intraday else False,
         })
 
@@ -1218,29 +1267,47 @@ def generate_historical_brackets(
         chosen: Optional[dict[str, Any]] = None
 
         # --- Formula 1: Unicorn (Breaker Block + contemporaneous FVG overlap after sweep) ---
-        for bb in reversed(newly_broken_bb):
-            for f in reversed(recent_fvgs):
-                if f["dir"] != bb["dir"] or f["idx"] < i - 3:
-                    continue
-                ov_top = min(bb["top"], f["top"])
-                ov_bot = max(bb["bot"], f["bot"])
-                if ov_top > ov_bot:
-                    s_side = bb["dir"]
-                    w_slice = candles[max(0, i - 18):i + 1]
-                    sw_b = min(w_slice, key=lambda x: float(x["low"])) if s_side == "LONG" else max(w_slice, key=lambda x: float(x["high"]))
-                    chosen = {
-                        "model": "Unicorn",
-                        "side": s_side,
-                        "entry": _r((ov_top + ov_bot) / 2.0, precision),
-                        "sweep_bar": sw_b,
-                        "sweep_price": float(sw_b["low"] if s_side == "LONG" else sw_b["high"]),
-                        "swept_label": "SSL Sweep" if s_side == "LONG" else "BSL Sweep",
-                        "tp_hint": None,
-                        "formula_proof": "Sweep -> Displacement MSS + BB/FVG overlap (Unicorn)",
-                    }
+        if not strict_ict_checklist or ctx["in_aplus_kz"]:
+            for bb in reversed(newly_broken_bb):
+                for f in reversed(recent_fvgs):
+                    if f["dir"] != bb["dir"] or f["idx"] < i - 3:
+                        continue
+                    ov_top = min(bb["top"], f["top"])
+                    ov_bot = max(bb["bot"], f["bot"])
+                    if ov_top > ov_bot:
+                        s_side = bb["dir"]
+                        w_slice = candles[max(0, i - 18):i + 1]
+                        if strict_ict_checklist:
+                            if s_side == "LONG":
+                                erl_lvls = [float(s["price"]) for s in prior_sl if s["idx"] < i - 2] + [
+                                    float(v) for v in (ctx["asia_lo"], ctx["lon_lo"], ctx["pdl"]) if v is not None
+                                ]
+                                w_lo = min(float(x["low"]) for x in w_slice)
+                                if not erl_lvls or not any(w_lo <= lvl for lvl in erl_lvls):
+                                    checklist_skips += 1
+                                    continue
+                            else:
+                                erl_lvls = [float(s["price"]) for s in prior_sh if s["idx"] < i - 2] + [
+                                    float(v) for v in (ctx["asia_hi"], ctx["lon_hi"], ctx["pdh"]) if v is not None
+                                ]
+                                w_hi = max(float(x["high"]) for x in w_slice)
+                                if not erl_lvls or not any(w_hi >= lvl for lvl in erl_lvls):
+                                    checklist_skips += 1
+                                    continue
+                        sw_b = min(w_slice, key=lambda x: float(x["low"])) if s_side == "LONG" else max(w_slice, key=lambda x: float(x["high"]))
+                        chosen = {
+                            "model": "Unicorn",
+                            "side": s_side,
+                            "entry": _r((ov_top + ov_bot) / 2.0, precision),
+                            "sweep_bar": sw_b,
+                            "sweep_price": float(sw_b["low"] if s_side == "LONG" else sw_b["high"]),
+                            "swept_label": "SSL Sweep" if s_side == "LONG" else "BSL Sweep",
+                            "tp_hint": None,
+                            "formula_proof": "Sweep -> Displacement MSS + BB/FVG overlap (Unicorn)",
+                        }
+                        break
+                if chosen:
                     break
-            if chosen:
-                break
 
         # --- Formula 2: Venom (08:00-09:30 EST Pre-Mkt Sweep + BPR + CISD) ---
         if chosen is None and ctx["in_venom"] and ctx["pm_hi"] is not None and ctx["pm_lo"] is not None:
@@ -1282,7 +1349,8 @@ def generate_historical_brackets(
                     }
 
         # --- Formula 3: Judas / Turtle Soup (Killzone Sweep of Asia/London/PDH/PDL + Rejection -> MSS/CISD) ---
-        if chosen is None and ctx["in_kz"] and (bull_mss or bear_mss or recent_fvgs):
+        judas_kz = ctx["in_aplus_kz"] if strict_ict_checklist else ctx["in_kz"]
+        if chosen is None and judas_kz and (bull_mss or bear_mss or recent_fvgs):
             w_slice = candles[max(0, i - 10):i + 1]
             # Collect active named ERL references (Asia H/L, London H/L, PDH/PDL)
             hi_refs = [(lbl, val) for lbl, val in (("Asia High", ctx["asia_hi"]), ("London High", ctx["lon_hi"]), ("PDH", ctx["pdh"])) if val is not None]
@@ -1330,7 +1398,8 @@ def generate_historical_brackets(
                         break
 
         # --- Formula 4: OTE 0.705 (Confirmed MSS leg >= 2.2 ATR + Fib 0.62-0.79 overlapping FVG/OB) ---
-        if chosen is None and (bull_mss or bear_mss):
+        ote_kz_ok = ctx["in_aplus_kz"] if strict_ict_checklist else True
+        if chosen is None and include_standalone_ote and ote_kz_ok and (bull_mss or bear_mss):
             leg_dir = "LONG" if bull_mss else "SHORT"
             w_slice = candles[max(0, i - 18):i + 1]
             if leg_dir == "LONG":
@@ -1393,11 +1462,22 @@ def generate_historical_brackets(
 
         side = chosen["side"]
         model = chosen["model"]
+        if strict_ict_checklist:
+            h1_i = bisect.bisect_right(h1_cts, int(cur["time"])) - 1
+            h1_bias = 0
+            if h1_i >= 19:
+                if h1_cls[h1_i] > h1_e50[h1_i] and h1_e20[h1_i] >= h1_e50[h1_i]:
+                    h1_bias = 1
+                elif h1_cls[h1_i] < h1_e50[h1_i] and h1_e20[h1_i] <= h1_e50[h1_i]:
+                    h1_bias = -1
+            if h1_bias != 0 and ((side == "LONG" and h1_bias < 0) or (side == "SHORT" and h1_bias > 0)):
+                checklist_skips += 1
+                continue
+
         idem_key = f"{model}:{side}:{int(cur['time'])}"
         if idem_key in seen_idem_keys:
             duplicate_blocked += 1
             continue
-        seen_idem_keys.add(idem_key)
         sweep_bar = chosen["sweep_bar"]
         entry = float(chosen["entry"])
 
@@ -1432,7 +1512,19 @@ def generate_historical_brackets(
             if not (tp2 < tp1 < entry < stop):
                 continue
 
+        if strict_ict_checklist:
+            m0 = ctx["midnight_open"]
+            deq = ctx["dealing_eq"]
+            pd_ok = (entry <= deq or (m0 is not None and entry <= m0)) if side == "LONG" else (entry >= deq or (m0 is not None and entry >= m0))
+            if not pd_ok:
+                checklist_skips += 1
+                continue
+
         eff_risk = max(1e-6, abs(entry - stop))
+        if max_sl_usd is not None and eff_risk > float(max_sl_usd):
+            sl_cap_skips += 1
+            continue
+        seen_idem_keys.add(idem_key)
         rr = round(abs(tp2 - entry) / eff_risk, 2)
 
         # Strict causal Bid/Ask limit fill check over next 18 bars (zero fill-bar close lookahead)
@@ -1477,6 +1569,14 @@ def generate_historical_brackets(
             continue
 
         eff_risk = max(1e-6, abs(fill_price - stop))
+        if max_sl_usd is not None and eff_risk > float(max_sl_usd):
+            sl_cap_skips += 1
+            continue
+        fill_day = _ict_trading_day(int(candles[fill_idx]["time"]))
+        if max_trades_per_day > 0 and day_trade_counts.get(fill_day, 0) >= max_trades_per_day:
+            daily_trade_cap_skips += 1
+            continue
+        day_trade_counts[fill_day] = day_trade_counts.get(fill_day, 0) + 1
         rr = round(abs(tp2 - fill_price) / eff_risk, 2)
         fric_r = (eff_slippage + eff_comm) / eff_risk
 
@@ -1580,6 +1680,7 @@ def generate_historical_brackets(
             be_r = round(0.5 - fric_r, 2)
 
         post_slice = candles[exit_idx + 1:min(len(candles), exit_idx + 13)]
+        post_slice_24 = candles[exit_idx + 1:min(len(candles), exit_idx + 25)]
         if outcome in {"LOSS", "TP1_THEN_SL"}:
             if gap_sl_hit:
                 post_mortem = f"Gap-through SL ({hold_r:+.2f}R after friction)"
@@ -1591,6 +1692,29 @@ def generate_historical_brackets(
                     for b in post_slice
                 )
                 post_mortem = "Stopped then hit TP2 (wider SL)" if reversed_to_tp2 else "Clean invalidation"
+
+            if outcome == "LOSS":
+                rev_24 = any(
+                    (float(b["high"]) >= tp2 if side == "LONG" else (float(b["low"]) + eff_spread) <= tp2)
+                    for b in post_slice_24
+                )
+                post_exit_note = "SL_STOP_HUNT_THEN_TP2" if rev_24 else "SL_TREND_CONT"
+            else:
+                hit_tp2_before_sl = False
+                for b in post_slice_24:
+                    if side == "LONG":
+                        if float(b["low"]) <= stop:
+                            break
+                        if float(b["high"]) >= tp2:
+                            hit_tp2_before_sl = True
+                            break
+                    else:
+                        if (float(b["high"]) + eff_spread) >= stop:
+                            break
+                        if (float(b["low"]) + eff_spread) <= tp2:
+                            hit_tp2_before_sl = True
+                            break
+                post_exit_note = "BE_MISSED_TP2" if hit_tp2_before_sl else "BE_SAVED_FROM_SL"
         elif outcome == "WIN":
             if post_slice:
                 extra_excursion = (
@@ -1601,8 +1725,10 @@ def generate_historical_brackets(
                 post_mortem = f"Ran +{extra_excursion:.1f}R past TP2" if extra_excursion >= 0.8 else "Clean TP2 hit"
             else:
                 post_mortem = "Clean TP2 hit"
+            post_exit_note = "CLEAN_TP2"
         else:
             post_mortem = f"Live {unrealized_r:+.1f}R" + (" (TP1 locked)" if hit_tp1 else "")
+            post_exit_note = "LIVE_OPEN"
 
         brackets.append({
             "id": len(brackets) + 1,
@@ -1617,6 +1743,7 @@ def generate_historical_brackets(
             "formula_proof": str(chosen["formula_proof"]),
             "entry": fill_price,
             "stop": stop,
+            "sl_distance_usd": round(eff_risk, precision),
             "tp1": tp1,
             "tp2": tp2,
             "rr": round(rr, 1),
@@ -1631,6 +1758,7 @@ def generate_historical_brackets(
             "unrealized_r": unrealized_r,
             "hit_tp1": hit_tp1,
             "post_mortem": post_mortem,
+            "post_exit_note": post_exit_note,
         })
         busy_until_idx = exit_idx
         next_allowed_idx = max(i + 8, exit_idx + 1) if not allow_overlap else max(i + 8, fill_idx + 3)
@@ -1694,6 +1822,13 @@ def generate_historical_brackets(
             "daily_sl_skips": daily_sl_skips,
             "friday_flattens": friday_flattens,
             "duplicate_blocked": duplicate_blocked,
+            "sl_cap_skips": sl_cap_skips,
+            "daily_trade_cap_skips": daily_trade_cap_skips,
+            "checklist_skips": checklist_skips,
+            "strict_ict_checklist": bool(strict_ict_checklist),
+            "include_standalone_ote": bool(include_standalone_ote),
+            "max_sl_usd": max_sl_usd,
+            "max_trades_per_day": int(max_trades_per_day),
         },
     }
     return {

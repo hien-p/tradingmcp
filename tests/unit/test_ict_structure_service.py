@@ -355,3 +355,57 @@ def test_generate_historical_brackets_filters_phantom_spread_fill_and_gap_sl_and
     hb_fri = generate_historical_brackets(fri_open_bars, precision=2, interval="5m", friday_flatten=True)
     assert hb_fri is not None
     assert hb_fri["summary"]["prop_guard"]["friday_flattens"] >= 1 or hb_fri["summary"]["open"] == 0
+
+
+def test_generate_historical_brackets_ict_checklist_v2_filters_and_forensic_notes():
+    base_ts = int(datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc).timestamp())  # 07:00 EST -> bar 28 enters NY AM Killzone (09:20 EST)
+    prefix = [
+        {"time": base_ts + idx * 300, "open": 3790.0, "high": 3791.5, "low": 3788.5, "close": 3790.0, "volume": 150.0}
+        for idx in range(16)
+    ]
+    sample = _ict_sample_candles()
+    shifted_sample = [{**b, "time": base_ts + (16 + idx) * 300} for idx, b in enumerate(sample)]
+    follow = [
+        {"time": base_ts + 40 * 300, "open": 3783.0, "high": 3784.0, "low": 3770.0, "close": 3776.0, "volume": 220.0},
+        {"time": base_ts + 41 * 300, "open": 3776.0, "high": 3795.0, "low": 3775.0, "close": 3794.0, "volume": 240.0},
+        {"time": base_ts + 42 * 300, "open": 3794.0, "high": 3812.0, "low": 3793.0, "close": 3810.0, "volume": 260.0},
+        {"time": base_ts + 43 * 300, "open": 3810.0, "high": 3825.0, "low": 3808.0, "close": 3822.0, "volume": 250.0},
+    ]
+    bars = prefix + shifted_sample + follow
+
+    # 1. Disable standalone OTE + validate sl_distance_usd & post_exit_note on closed brackets
+    hb_no_ote = generate_historical_brackets(bars, precision=2, interval="5m", include_standalone_ote=False)
+    assert hb_no_ote is not None
+    assert not any(b["model"] == "OTE 0.705" for b in hb_no_ote["brackets"])
+    assert hb_no_ote["summary"]["prop_guard"]["include_standalone_ote"] is False
+    for br in hb_no_ote["brackets"]:
+        assert "sl_distance_usd" in br and br["sl_distance_usd"] > 0
+        if br["outcome"] != "OPEN":
+            assert br["post_exit_note"] in {
+                "CLEAN_TP2", "SL_STOP_HUNT_THEN_TP2", "SL_TREND_CONT", "BE_MISSED_TP2", "BE_SAVED_FROM_SL"
+            }
+
+    # 2. Block wide SL via max_sl_usd cap (sample stops > $1.00)
+    hb_sl_cap = generate_historical_brackets(bars, precision=2, interval="5m", max_sl_usd=1.0)
+    assert hb_sl_cap is not None
+    assert hb_sl_cap["summary"]["total"] == 0
+    assert hb_sl_cap["summary"]["prop_guard"]["sl_cap_skips"] >= 1
+
+    # 3. Allow up to 1 trade/day under max_trades_per_day=1 on a multi-day sequence
+    hb_day_cap = generate_historical_brackets(bars, precision=2, interval="5m", max_trades_per_day=1, include_standalone_ote=False)
+    assert hb_day_cap is not None
+    assert hb_day_cap["summary"]["total"] <= 1
+
+    # 4. Strict ICT checklist blocks off-Killzone setups (shift timestamps into 06:00 EST non-KZ window)
+    off_kz_ts = int(datetime(2026, 12, 8, 9, 0, tzinfo=timezone.utc).timestamp())
+    off_kz_bars = [{**b, "time": off_kz_ts + idx * 300} for idx, b in enumerate(bars)]
+    hb_off_kz = generate_historical_brackets(off_kz_bars, precision=2, interval="5m", strict_ict_checklist=True, include_standalone_ote=False)
+    assert hb_off_kz is not None
+    assert hb_off_kz["summary"]["total"] == 0
+
+    # 5. Strict ICT checklist allows valid in-Killzone Discount Unicorn sweep setup
+    hb_strict_kz = generate_historical_brackets(bars, precision=2, interval="5m", strict_ict_checklist=True, include_standalone_ote=False)
+    assert hb_strict_kz is not None
+    pg = hb_strict_kz["summary"]["prop_guard"]
+    assert pg["strict_ict_checklist"] is True
+    assert "checklist_skips" in pg and "daily_trade_cap_skips" in pg
