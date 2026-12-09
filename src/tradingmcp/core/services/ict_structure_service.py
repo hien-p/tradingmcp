@@ -50,13 +50,22 @@ def _detect_3bar_swings(candles: list[dict[str, Any]], precision: int) -> list[d
     return swings
 
 
+_NY_TZ = ZoneInfo("America/New_York")
+
+
+def _ict_trading_day(ts_sec: int) -> str:
+    """Return NY FX/Gold trading date rolling cleanly at 17:00 EST (New York close)."""
+    ny_dt = datetime.fromtimestamp(int(ts_sec), tz=timezone.utc).astimezone(_NY_TZ)
+    return (ny_dt + timedelta(hours=7)).strftime("%Y-%m-%d")
+
+
 def _compute_pdh_pdl(candles: list[dict[str, Any]], precision: int) -> tuple[Optional[float], Optional[float], Optional[int], Optional[int]]:
     if not candles:
         return None, None, None, None
     by_day: dict[str, tuple[float, float, int, int]] = {}
     day_order: list[str] = []
     for b in candles:
-        d = datetime.fromtimestamp(b["time"], tz=timezone.utc).strftime("%Y-%m-%d")
+        d = _ict_trading_day(int(b["time"]))
         hi, lo, t_val = float(b["high"]), float(b["low"]), int(b["time"])
         if d not in by_day:
             by_day[d] = (hi, lo, t_val, t_val)
@@ -1014,8 +1023,12 @@ def generate_historical_brackets(
     slippage: Optional[float] = None,
     commission_rt: Optional[float] = None,
     allow_overlap: bool = False,
+    max_sl_per_day: int = 2,
+    friday_flatten: bool = True,
+    risk_pct: float = 0.5,
+    initial_capital: float = 10_000.0,
 ) -> Optional[dict[str, Any]]:
-    """Causally scan real OHLCV history for exact 4 GTrader Playbook A+ setups with Bid/Ask spread, friction, and SL-before-TP audit."""
+    """Causally scan OHLCV history for 4 GTrader Playbook A+ setups with Bid/Ask spread, friction, Prop Guards, and SL-before-TP audit."""
     if len(candles) < 30:
         return None
 
@@ -1036,9 +1049,17 @@ def generate_historical_brackets(
     overlap_skips = 0
     gap_sl_events = 0
     same_bar_sl_events = 0
+    daily_sl_skips = 0
+    friday_flattens = 0
+    duplicate_blocked = 0
+    seen_idem_keys: set[str] = set()
+    day_sl_counts: dict[str, int] = {}
+    equity = max(100.0, float(initial_capital))
+    peak_equity = equity
+    max_dd_pct = 0.0
 
-    # 1. Precompute causal EST Killzone / Pre-market / PDH / PDL snapshots per bar index
-    ny_tz = ZoneInfo("America/New_York")
+    # 1. Precompute causal EST Killzone / Pre-market / 17:00 EST PDH / PDL snapshots per bar index
+    ny_tz = _NY_TZ
     intraday = interval in {"5m", "15m", "30m", "1h"}
     bar_ctx: list[dict[str, Any]] = []
 
@@ -1064,7 +1085,7 @@ def generate_historical_brackets(
 
     for b in candles:
         dt_utc = datetime.fromtimestamp(int(b["time"]), tz=timezone.utc)
-        d_str = dt_utc.strftime("%Y-%m-%d")
+        d_str = _ict_trading_day(int(b["time"]))
         if cur_day and d_str != cur_day:
             prev_pdh, prev_pdl = cur_hi, cur_lo
             cur_hi, cur_lo = float(b["high"]), float(b["low"])
@@ -1360,8 +1381,23 @@ def generate_historical_brackets(
         if chosen is None:
             continue
 
+        sig_day = _ict_trading_day(int(cur["time"]))
+        if max_sl_per_day > 0 and day_sl_counts.get(sig_day, 0) >= max_sl_per_day:
+            daily_sl_skips += 1
+            continue
+
+        if friday_flatten:
+            sig_dt = datetime.fromtimestamp(int(cur["time"]), tz=timezone.utc)
+            if sig_dt.weekday() == 4 and (sig_dt.hour > 20 or (sig_dt.hour == 20 and sig_dt.minute >= 30)):
+                continue
+
         side = chosen["side"]
         model = chosen["model"]
+        idem_key = f"{model}:{side}:{int(cur['time'])}"
+        if idem_key in seen_idem_keys:
+            duplicate_blocked += 1
+            continue
+        seen_idem_keys.add(idem_key)
         sweep_bar = chosen["sweep_bar"]
         entry = float(chosen["entry"])
 
@@ -1511,6 +1547,31 @@ def generate_historical_brackets(
                 be_r = round((0.5 - fric_r) if be_stopped else (0.5 + 0.5 * rr - fric_r), 2)
                 break
 
+            if friday_flatten and k > fill_idx:
+                k_dt = datetime.fromtimestamp(int(kb["time"]), tz=timezone.utc)
+                if k_dt.weekday() == 4 and (k_dt.hour > 20 or (k_dt.hour == 20 and k_dt.minute >= 55)):
+                    exit_idx = k
+                    friday_flattens += 1
+                    exit_mark = float(kb["close"]) if side == "LONG" else float(kb["close"]) + eff_spread
+                    raw_r = ((exit_mark - fill_price) if side == "LONG" else (fill_price - exit_mark)) / eff_risk - fric_r
+                    outcome = "WIN" if raw_r > 0 else "LOSS"
+                    hold_r = round(raw_r, 2)
+                    be_r = round(0.5 - fric_r, 2) if hit_tp1 else round(raw_r, 2)
+                    break
+
+        risk_usd = equity * max(0.05, float(risk_pct)) / 100.0
+        qty_oz = round(risk_usd / eff_risk, 4)
+        realized_r = hold_r if outcome != "OPEN" else 0.0
+        pnl_usd = round(risk_usd * realized_r, 2)
+        if outcome != "OPEN":
+            equity = max(1.0, equity + pnl_usd)
+            peak_equity = max(peak_equity, equity)
+            dd_now = (peak_equity - equity) / peak_equity * 100.0 if peak_equity > 0 else 0.0
+            max_dd_pct = max(max_dd_pct, dd_now)
+        if outcome in {"LOSS", "TP1_THEN_SL"}:
+            ex_day = _ict_trading_day(int(candles[exit_idx]["time"]))
+            day_sl_counts[ex_day] = day_sl_counts.get(ex_day, 0) + 1
+
         unrealized_r = round(
             ((float(candles[-1]["close"]) - fill_price) if side == "LONG" else (fill_price - float(candles[-1]["close"]) - eff_spread)) / eff_risk,
             2,
@@ -1559,6 +1620,9 @@ def generate_historical_brackets(
             "tp1": tp1,
             "tp2": tp2,
             "rr": round(rr, 1),
+            "qty_oz": qty_oz,
+            "pnl_usd": pnl_usd,
+            "idempotency_key": idem_key,
             "friction_r": round(fric_r, 3),
             "gap_sl": bool(gap_sl_hit and outcome in {"LOSS", "TP1_THEN_SL"}),
             "outcome": outcome,
@@ -1619,6 +1683,17 @@ def generate_historical_brackets(
             "overlap_skips": overlap_skips,
             "gap_sl_events": gap_sl_events,
             "same_bar_sl_events": same_bar_sl_events,
+        },
+        "prop_guard": {
+            "initial_capital": round(float(initial_capital), 2),
+            "final_equity": round(equity, 2),
+            "max_dd_pct": round(max_dd_pct, 2),
+            "risk_pct": float(risk_pct),
+            "max_sl_per_day": int(max_sl_per_day),
+            "friday_flatten": bool(friday_flatten),
+            "daily_sl_skips": daily_sl_skips,
+            "friday_flattens": friday_flattens,
+            "duplicate_blocked": duplicate_blocked,
         },
     }
     return {

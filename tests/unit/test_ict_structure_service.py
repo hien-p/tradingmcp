@@ -12,8 +12,8 @@ from tradingmcp.core.services.ict_structure_service import (
 
 
 def _ict_sample_candles() -> list[dict]:
-    """Synthetic 40-bar series across 2 UTC days with clear swings, FVG, OB, and MSS."""
-    base_ts = int(datetime(2026, 12, 8, 22, 0, tzinfo=timezone.utc).timestamp())
+    """Synthetic 24-bar series across 2 NY 17:00 EST trading days with clear swings, FVG, OB, and MSS."""
+    base_ts = int(datetime(2026, 12, 8, 20, 0, tzinfo=timezone.utc).timestamp())
     # 20 bars down then displacement up creating FVG + Bullish OB + MSS
     prices = [
         (3790, 3792, 3788, 3789),
@@ -326,3 +326,32 @@ def test_generate_historical_brackets_filters_phantom_spread_fill_and_gap_sl_and
     assert hb_gap is not None and hb_gap["summary"]["losses"] >= 1
     assert hb_gap["summary"]["friction_model"]["gap_sl_events"] >= 1
     assert any(b["hold_r"] < -1.2 and b["gap_sl"] for b in hb_gap["brackets"])
+
+    # 4. Prop Guard checks: idempotency_key, positive qty_oz, max_dd_pct >= 0, NY 17:00 EST day boundary, and friday_flatten
+    pg = hb_multi["summary"]["prop_guard"]
+    assert pg["initial_capital"] == 10_000.0
+    assert pg["max_dd_pct"] >= 0.0
+    for b in hb_multi["brackets"]:
+        assert isinstance(b.get("idempotency_key"), str) and ":" in b["idempotency_key"]
+        assert b["qty_oz"] > 0
+
+    from tradingmcp.core.services.ict_structure_service import _ict_trading_day
+    # 2026-12-08 21:55 UTC (16:55 EST) -> Dec 8; 2026-12-08 22:05 UTC (17:05 EST) -> Dec 9
+    t_before_5pm_est = int(datetime(2026, 12, 8, 21, 55, tzinfo=timezone.utc).timestamp())
+    t_after_5pm_est = int(datetime(2026, 12, 8, 22, 5, tzinfo=timezone.utc).timestamp())
+    assert _ict_trading_day(t_before_5pm_est) == "2026-12-08"
+    assert _ict_trading_day(t_after_5pm_est) == "2026-12-09"
+
+    # Friday 20:55 UTC open bracket flattens automatically before weekend gap
+    fri_open_bars = [
+        {"time": int(datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc).timestamp()) + idx * 300, **b}
+        for idx, b in enumerate(
+            {k: v for k, v in row.items() if k != "time"} for row in (pure_long + [
+                {"time": 0, "open": target_entry + 4.0, "high": target_entry + 5.0, "low": round(target_entry - 1.20, 2), "close": target_entry + 1.0, "volume": 200.0},
+                *[{"time": 0, "open": target_entry + 1.0, "high": target_entry + 2.0, "low": target_entry + 0.5, "close": target_entry + 1.5, "volume": 150.0} for _ in range(46)],
+            ])
+        )
+    ]
+    hb_fri = generate_historical_brackets(fri_open_bars, precision=2, interval="5m", friday_flatten=True)
+    assert hb_fri is not None
+    assert hb_fri["summary"]["prop_guard"]["friday_flattens"] >= 1 or hb_fri["summary"]["open"] == 0
