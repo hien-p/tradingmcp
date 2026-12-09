@@ -497,3 +497,32 @@ def test_curriculum_gap_primitives_macros_cbdr_std_ndog_po3_and_silver_bullet():
     assert any(b["model"] == "Silver Bullet AM" for b in hb_sb_on["brackets"])
     assert not any(b["model"] == "Silver Bullet AM" for b in hb_sb_off["brackets"])
 
+
+def test_timeframe_scoped_zone_caps_and_strict_anti_overlap():
+    start_ts = int(datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc).timestamp())
+    bars = []
+    px = 3760.0
+    for i in range(180):
+        step = ((i % 8) - 3) * 0.9 + (0.4 if i % 6 == 0 else -0.1)
+        o = px
+        c = round(o + step, 2)
+        h = round(max(o, c) + (2.4 if i % 5 == 0 else 0.6), 2)
+        l = round(min(o, c) - (2.2 if i % 7 == 0 else 0.5), 2)
+        bars.append({"time": start_ts + i * 300, "open": o, "high": h, "low": l, "close": c, "volume": 150.0})
+        px = c
+
+    res_5m = detect_ict_structure(bars, precision=2, interval="5m")
+    res_15m = detect_ict_structure(bars[::3], precision=2, interval="15m")
+    assert len(res_5m["zones"]) <= 4
+    assert len(res_15m["zones"]) <= 5
+
+    for res, limit in ((res_5m, 0.30), (res_15m, 0.35)):
+        z_list = res["zones"]
+        for a_i in range(len(z_list)):
+            for b_i in range(a_i + 1, len(z_list)):
+                za, zb = z_list[a_i], z_list[b_i]
+                ov = min(za["top"], zb["top"]) - max(za["bottom"], zb["bottom"])
+                min_h = max(1e-9, min(za["top"] - za["bottom"], zb["top"] - zb["bottom"]))
+                assert (ov / min_h) < limit
+
+

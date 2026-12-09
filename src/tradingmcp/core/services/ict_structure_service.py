@@ -320,8 +320,9 @@ def _prune_overlapping_zones(
     cur_close: Optional[float] = None,
     atr_ref: Optional[float] = None,
     recent_after_time: Optional[int] = None,
+    max_overlap_ratio: float = 0.35,
 ) -> list[dict[str, Any]]:
-    """Keep top-priority, localized, non-overlapping ICT zones (max 1 Bull + 1 Bear near live price)."""
+    """Keep top-priority, localized, non-overlapping ICT zones scaled cleanly per timeframe."""
     priority = {"UNICORN": 5, "BPR": 4, "FVG": 3, "BB": 2, "OB": 1, "iFVG": 0}
     atr = max(float(atr_ref), 1e-6) if atr_ref is not None else None
 
@@ -353,7 +354,7 @@ def _prune_overlapping_zones(
             k_top = float(k["top"])
             k_bot = float(k["bottom"])
             ov = min(c_top, k_top) - max(c_bot, k_bot)
-            if ov > 0 and (ov / min(c_h, max(1e-9, k_top - k_bot))) >= 0.45:
+            if ov > 0 and (ov / min(c_h, max(1e-9, k_top - k_bot))) >= max_overlap_ratio:
                 return True
         return False
 
@@ -2177,7 +2178,8 @@ def detect_ict_structure(
 
     raw_swings = _detect_3bar_swings(candles, precision)
     last_atr = next((float(v) for v in reversed(atr_vals) if v is not None), max(1e-6, closes[-1] * 0.001))
-    swings = _filter_prominent_swings(raw_swings, last_atr, min_bar_gap=3)
+    is_m5 = interval == "5m"
+    swings = _filter_prominent_swings(raw_swings, last_atr, min_bar_gap=4 if is_m5 else 3)
     pdh, pdl, pdh_t, pdl_t = _compute_pdh_pdl(candles, precision)
     fvgs, bprs = _detect_fvgs_and_bpr(candles, atr_vals, precision)
     obs = _detect_order_blocks_and_breakers(candles, fvgs, precision)
@@ -2265,10 +2267,11 @@ def detect_ict_structure(
 
     zones = _prune_overlapping_zones(
         [*fvgs, *bprs, *obs],
-        max_total=6,
+        max_total=4 if is_m5 else 5,
         cur_close=cur_close,
         atr_ref=last_atr,
         recent_after_time=recent_after,
+        max_overlap_ratio=0.30 if is_m5 else 0.35,
     )
     auto_setup = _detect_auto_setup_concept(
         candles=candles,
