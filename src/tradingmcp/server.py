@@ -499,7 +499,7 @@ def trading_chart(
     symbol: str = "BTC-USD",
     period: str = "6mo",
     interval: str = "1d",
-    indicators: str = "ema20,ema50,volume,rsi,ict,brackets",
+    indicators: str = "volume,rsi,ict,brackets",
     strategy: Optional[str] = None,
     exchange: Optional[str] = None,
     source: str = "auto",
@@ -515,7 +515,7 @@ def trading_chart(
         period: History range: 1d | 5d | 1mo | 3mo | 6mo | 1y | 2y | 5y (default 6mo)
         interval: Bar timeframe: 5m | 15m | 30m | 1h | 4h | 1d | 1wk (default 1d)
         indicators: Comma-separated overlays/oscillators: ema20, ema50, sma200,
-            bollinger, supertrend, donchian, volume, rsi, macd, smart_money, ict, pd_ote, sessions, auto_setup, brackets
+            bollinger, supertrend, donchian, volume, rsi, macd, smart_money, ict, pd_ote, sessions, macros, auto_setup, brackets
         strategy: Optional strategy backtest overlay: rsi | bollinger | macd | ema_cross |
             supertrend | donchian | rsi_pullback | keltner_breakout | triple_ema
         exchange: Optional exchange mapping (EGX -> .CA, BIST -> .IS, TADAWUL -> .SR)
@@ -551,7 +551,7 @@ def app_chart_data(
     symbol: str = "BTC-USD",
     period: str = "6mo",
     interval: str = "1d",
-    indicators: str = "ema20,ema50,volume,rsi,ict,brackets",
+    indicators: str = "volume,rsi,ict,brackets",
     strategy: Optional[str] = None,
     exchange: Optional[str] = None,
     source: str = "auto",

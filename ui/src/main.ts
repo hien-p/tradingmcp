@@ -203,6 +203,7 @@ const OVERLAY_DEFS = [
   { id: 'ict', label: 'ICT' },
   { id: 'pd_ote', label: 'P/D OTE' },
   { id: 'sessions', label: 'Killzones' },
+  { id: 'macros', label: 'Macros' },
   { id: 'auto_setup', label: 'A+ Setup' },
   { id: 'brackets', label: 'All Brackets' },
 ] as const;
@@ -219,7 +220,7 @@ const state = {
   interval: '1d',
   period: '6mo',
   source: 'auto',
-  overlays: new Set<string>(['ema20', 'ema50', 'volume', 'ict', 'brackets']),
+  overlays: new Set<string>(['volume', 'ict', 'brackets']),
   pane: 'rsi' as SubPaneMode,
   strategy: '',
   showFiveQ: false,
@@ -290,16 +291,39 @@ const paneResizeObserver = new ResizeObserver(() => {
 });
 paneResizeObserver.observe(els.mainPane);
 
-const app = new App({ name: 'TradingMCP Chart', version: '1.1.0' }, {});
+const app = new App({ name: 'TradingMCP Chart', version: '1.4.0' }, {});
 
 function chartPalette(theme: 'dark' | 'light') {
   const isLight = theme === 'light';
   return {
     bg: isLight ? '#ffffff' : '#111317',
     text: isLight ? '#4b5563' : '#9ea6b4',
-    grid: isLight ? 'rgba(0, 0, 0, 0.035)' : 'rgba(255, 255, 255, 0.035)',
+    grid: isLight ? 'rgba(0, 0, 0, 0.025)' : 'rgba(255, 255, 255, 0.035)',
     border: isLight ? '#dde2ea' : '#2a2f3a',
     crosshair: isLight ? 'rgba(20, 23, 28, 0.25)' : 'rgba(241, 243, 245, 0.25)',
+  };
+}
+
+function candleStyleFor(theme: 'dark' | 'light') {
+  if (theme === 'light') {
+    return {
+      upColor: '#37a652',
+      downColor: '#22262e',
+      borderVisible: true,
+      borderUpColor: '#22262e',
+      borderDownColor: '#22262e',
+      wickUpColor: '#22262e',
+      wickDownColor: '#22262e',
+    };
+  }
+  return {
+    upColor: '#26a69a',
+    downColor: '#ef5350',
+    borderVisible: false,
+    borderUpColor: '#26a69a',
+    borderDownColor: '#ef5350',
+    wickUpColor: '#26a69a',
+    wickDownColor: '#ef5350',
   };
 }
 
@@ -345,13 +369,7 @@ function buildChartOptions(theme: 'dark' | 'light', showTimeAxis: boolean) {
 function initCharts() {
   if (!mainChart) {
     mainChart = createChart(els.mainChartHost, buildChartOptions(state.theme, false));
-    candleSeries = mainChart.addSeries(CandlestickSeries, {
-      upColor: '#26a69a',
-      downColor: '#ef5350',
-      borderVisible: false,
-      wickUpColor: '#26a69a',
-      wickDownColor: '#ef5350',
-    });
+    candleSeries = mainChart.addSeries(CandlestickSeries, candleStyleFor(state.theme));
     volumeSeries = mainChart.addSeries(HistogramSeries, {
       priceFormat: { type: 'volume' },
       priceScaleId: '',
@@ -424,6 +442,9 @@ function applyThemeToCharts(theme: 'dark' | 'light') {
   document.documentElement.setAttribute('data-theme', theme);
   if (mainChart) {
     mainChart.applyOptions(buildChartOptions(theme, false));
+  }
+  if (candleSeries) {
+    candleSeries.applyOptions(candleStyleFor(theme));
   }
   if (subChart) {
     subChart.applyOptions({
@@ -810,6 +831,7 @@ function renderPayload(payload: ChartPayload) {
     state.overlays.has('sessions'),
     state.overlays.has('auto_setup'),
     state.overlays.has('brackets'),
+    state.overlays.has('macros'),
   );
   drawingManager.setAgentAnnotations(payload.agent_annotations ?? null);
   drawingManager.resize();
@@ -1056,7 +1078,7 @@ function renderControls() {
           state.overlays.delete('brackets');
         }
       }
-      const clientOnly = new Set(['ict', 'pd_ote', 'sessions', 'auto_setup', 'brackets']);
+      const clientOnly = new Set(['ict', 'pd_ote', 'sessions', 'macros', 'auto_setup', 'brackets']);
       if (clientOnly.has(ov.id) && state.payload?.ict_structure) {
         drawingManager.setIctOverlay(
           state.payload.ict_structure,
@@ -1065,6 +1087,7 @@ function renderControls() {
           state.overlays.has('sessions'),
           state.overlays.has('auto_setup'),
           state.overlays.has('brackets'),
+          state.overlays.has('macros'),
         );
         updateBracketsKpiStrip(state.payload);
         renderControls();

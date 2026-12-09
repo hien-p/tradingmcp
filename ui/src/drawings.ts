@@ -111,11 +111,24 @@ export interface AgentFib {
 
 export interface IctSession {
   name: string;
-  kind: 'ASIA' | 'LONDON' | 'NY';
+  kind: 'ASIA' | 'LONDON' | 'NY' | 'NY_PM';
   t1: number;
   t2: number;
   high: number;
   low: number;
+  hi_ext_t2?: number;
+  lo_ext_t2?: number;
+}
+
+export interface IctMacro {
+  name: string;
+  kind: 'LONDON' | 'NY_AM' | 'NY_LUNCH' | 'NY_PM';
+  t1: number;
+  t2: number;
+  high: number;
+  low: number;
+  hi_ext_t2?: number;
+  lo_ext_t2?: number;
 }
 
 export interface IctChecklistItem {
@@ -186,6 +199,7 @@ export interface IctStructurePayload {
   zones: IctZone[];
   mss: IctMss[];
   sessions?: IctSession[];
+  macros?: IctMacro[];
   dealing_range: DealingRange | null;
   auto_setup?: IctAutoSetup | null;
   historical_brackets?: HistoricalBracketsPayload | null;
@@ -295,6 +309,7 @@ export class ChartDrawingManager {
   private showIct = true;
   private showPdOte = false;
   private showSessions = false;
+  private showMacros = false;
   private showAutoSetup = true;
   private showBrackets = true;
 
@@ -341,6 +356,7 @@ export class ChartDrawingManager {
     showSessions = false,
     showAutoSetup = true,
     showBrackets = true,
+    showMacros = false,
   ) {
     this.ictData = ict;
     this.showIct = showIct;
@@ -348,6 +364,7 @@ export class ChartDrawingManager {
     this.showSessions = showSessions;
     this.showAutoSetup = showAutoSetup;
     this.showBrackets = showBrackets;
+    this.showMacros = showMacros;
     this.scheduleDraw();
   }
 
@@ -875,21 +892,47 @@ export class ChartDrawingManager {
     const maxDrawW = Math.max(40, w - this.RIGHT_GUTTER);
     const maxY = Math.max(40, h - 18);
 
-    // 1. Background Layers (Killzones & Dealing Range shading)
+    const showHistoricalActive = Boolean(
+      this.showBrackets && this.ictData?.historical_brackets && this.ictData.historical_brackets.brackets.length > 0,
+    );
+    const visibleBrackets = showHistoricalActive && this.ictData?.historical_brackets
+      ? this.selectVisibleBrackets(maxDrawW, this.ictData.historical_brackets)
+      : [];
+
+    const zoneOverlapsBracket = (z: IctZone) => {
+      if (visibleBrackets.length === 0) return false;
+      for (const item of visibleBrackets) {
+        const b = item.bracket;
+        const bEndT = b.outcome === 'OPEN' ? Number.MAX_SAFE_INTEGER : b.exit_time;
+        const timeOv = Math.min(z.t2, bEndT) >= Math.max(z.t1, b.entry_time);
+        const bHi = Math.max(b.stop, b.tp2);
+        const bLo = Math.min(b.stop, b.tp2);
+        const priceOv = Math.min(z.top, bHi) >= Math.max(z.bottom, bLo);
+        if (timeOv && priceOv) return true;
+      }
+      return false;
+    };
+
+    const visibleIctZones = this.showIct && this.ictData
+      ? this.ictData.zones.filter((z) => !zoneOverlapsBracket(z))
+      : [];
+
+    // 1. Background Layers (Killzones, ICT Macros, Dealing Range & Localized PDA Zones)
     if (this.showSessions && this.ictData?.sessions) {
       this.drawSessions(ctx, maxDrawW, h, this.ictData.sessions);
+    }
+    if (this.showMacros && this.ictData?.macros) {
+      this.drawMacros(ctx, maxDrawW, h, this.ictData.macros);
     }
     if (this.showPdOte && this.ictData?.dealing_range) {
       this.drawDealingRangeBg(ctx, maxDrawW, this.ictData.dealing_range);
     }
-    if (this.showIct && this.ictData) {
-      for (const z of this.ictData.zones) this.drawZoneBox(ctx, maxDrawW, z);
-    }
+    for (const z of visibleIctZones) this.drawZoneBox(ctx, maxDrawW, z);
     if (this.agentData) {
       for (const z of this.agentData.zones) this.drawZoneBox(ctx, maxDrawW, z);
     }
 
-    // 2. High-Priority Agent Annotations or Auto A+ Setup Concept (Trade R:R, CISD, Curved Callouts)
+    // 2. High-Priority Agent Annotations or Playbook Brackets / Auto A+ Setup
     const hasCustomPos = Boolean(this.agentData && this.agentData.positions.length > 0);
     const hasCustomCallouts = Boolean(this.agentData && this.agentData.callouts.length > 0);
 
@@ -899,10 +942,6 @@ export class ChartDrawingManager {
       for (const lv of this.agentData.levels) this.drawLevelLine(ctx, maxDrawW, maxY, lv);
       if (this.agentData.fib) this.drawFibBox(ctx, maxDrawW, maxY, this.agentData.fib);
     }
-
-    const showHistoricalActive = Boolean(
-      this.showBrackets && this.ictData?.historical_brackets && this.ictData.historical_brackets.brackets.length > 0,
-    );
 
     if (this.showAutoSetup && this.ictData?.auto_setup) {
       const setup = this.ictData.auto_setup;
@@ -919,8 +958,8 @@ export class ChartDrawingManager {
       }
     }
 
-    if (showHistoricalActive && this.ictData?.historical_brackets) {
-      this.drawHistoricalBrackets(ctx, maxDrawW, maxY, this.ictData.historical_brackets);
+    if (visibleBrackets.length > 0) {
+      this.drawHistoricalBrackets(ctx, maxDrawW, maxY, visibleBrackets);
     }
 
     // 3. Auto ICT Lines & Deferred Non-Colliding Labels
@@ -930,7 +969,7 @@ export class ChartDrawingManager {
     if (this.showIct && this.ictData) {
       for (const lv of this.ictData.levels) this.drawLevelLine(ctx, maxDrawW, maxY, lv);
       for (const m of this.ictData.mss) this.drawMssLine(ctx, maxDrawW, maxY, m);
-      for (const z of this.ictData.zones) this.drawZoneLabel(ctx, maxDrawW, maxY, z);
+      for (const z of visibleIctZones) this.drawZoneLabel(ctx, maxDrawW, maxY, z);
     }
     if (this.agentData) {
       for (const z of this.agentData.zones) this.drawZoneLabel(ctx, maxDrawW, maxY, z);
@@ -948,23 +987,19 @@ export class ChartDrawingManager {
     }
   }
 
-  private drawHistoricalBrackets(
-    ctx: CanvasRenderingContext2D,
+  private selectVisibleBrackets(
     maxDrawW: number,
-    maxY: number,
     payload: HistoricalBracketsPayload,
-  ) {
+  ): Array<{ bracket: HistoricalBracket; x1: number; right: number }> {
     const candles = this.opts.getCandles();
     const lastTime = candles.length ? candles[candles.length - 1].time : 0;
     const step = candles.length >= 2 ? Math.max(60, lastTime - candles[candles.length - 2].time) : 300;
-    const clampY = (y: number) => Math.max(4, Math.min(maxY + 12, y));
-
     const placedX: Array<[number, number]> = [];
-    const maxVisible = 5;
+    const selected: Array<{ bracket: HistoricalBracket; x1: number; right: number }> = [];
+    const maxVisible = 3;
 
-    // Walk newest-to-oldest so freshest setups win horizontal viewport space without overlap
     for (let idx = payload.brackets.length - 1; idx >= 0; idx--) {
-      if (placedX.length >= maxVisible) break;
+      if (selected.length >= maxVisible) break;
       const b = payload.brackets[idx];
       const x1Raw = this.timeToX(b.entry_time);
       const x2Raw = b.outcome === 'OPEN' ? this.timeToX(lastTime + step * 8) : this.timeToX(b.exit_time);
@@ -972,7 +1007,7 @@ export class ChartDrawingManager {
       if (x2Raw < 0 || x1Raw > maxDrawW) continue;
       const x1 = Math.max(0, x1Raw);
       const uncappedRight = Math.min(maxDrawW - 4, Math.max(x1 + 22, x2Raw));
-      const right = b.outcome === 'OPEN' ? uncappedRight : Math.min(uncappedRight, x1 + 130);
+      const right = b.outcome === 'OPEN' ? Math.min(uncappedRight, x1 + 125) : Math.min(uncappedRight, x1 + 125);
       const rw = right - x1;
       if (rw < 8) continue;
 
@@ -986,6 +1021,25 @@ export class ChartDrawingManager {
       }
       if (overlaps) continue;
       placedX.push([x1, right]);
+      selected.push({ bracket: b, x1, right });
+    }
+    return selected;
+  }
+
+  private drawHistoricalBrackets(
+    ctx: CanvasRenderingContext2D,
+    maxDrawW: number,
+    maxY: number,
+    visible: Array<{ bracket: HistoricalBracket; x1: number; right: number }>,
+  ) {
+    const isLight = this.opts.getTheme() === 'light';
+    const clampY = (y: number) => Math.max(4, Math.min(maxY + 12, y));
+
+    for (const item of visible) {
+      const b = item.bracket;
+      const x1 = item.x1;
+      const right = item.right;
+      const rw = right - x1;
 
       const yEntry = this.priceToY(b.entry);
       const yStop = this.priceToY(b.stop);
@@ -995,23 +1049,23 @@ export class ChartDrawingManager {
       ctx.save();
       const tpTop = Math.min(clampY(yEntry), clampY(yTp2));
       const tpBot = Math.max(clampY(yEntry), clampY(yTp2));
-      ctx.fillStyle = b.outcome === 'OPEN' ? 'rgba(38, 166, 154, 0.22)' : 'rgba(38, 166, 154, 0.14)';
+      ctx.fillStyle = isLight ? 'rgba(38, 166, 154, 0.28)' : 'rgba(38, 166, 154, 0.22)';
       ctx.fillRect(x1, tpTop, rw, Math.max(2, tpBot - tpTop));
 
       const slTop = Math.min(clampY(yEntry), clampY(yStop));
       const slBot = Math.max(clampY(yEntry), clampY(yStop));
-      ctx.fillStyle = b.outcome === 'OPEN' ? 'rgba(239, 83, 80, 0.18)' : 'rgba(239, 83, 80, 0.12)';
+      ctx.fillStyle = isLight ? 'rgba(239, 83, 80, 0.18)' : 'rgba(239, 83, 80, 0.17)';
       ctx.fillRect(x1, slTop, rw, Math.max(2, slBot - slTop));
 
-      ctx.strokeStyle = 'rgba(100, 116, 139, 0.65)';
-      ctx.lineWidth = 0.9;
+      ctx.strokeStyle = isLight ? 'rgba(30, 41, 59, 0.65)' : 'rgba(148, 163, 184, 0.65)';
+      ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(x1, yEntry);
       ctx.lineTo(x1 + rw, yEntry);
       ctx.stroke();
 
-      // Subtle diagonal target line matching TradingView / GTrader position box
-      ctx.strokeStyle = 'rgba(100, 116, 139, 0.35)';
+      // Subtle diagonal target line matching GTrader TradingView position tool
+      ctx.strokeStyle = isLight ? 'rgba(71, 85, 105, 0.45)' : 'rgba(148, 163, 184, 0.45)';
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
       ctx.moveTo(x1, yEntry);
@@ -1019,26 +1073,25 @@ export class ChartDrawingManager {
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Optional swept liquidity hairline linking the sweep candle to entry
+      // Clean thin swept-liquidity hairline linking sweep candle to entry
       if (b.sweep_time && b.sweep_price != null) {
         const sx = this.timeToX(b.sweep_time);
         const sy = this.priceToY(b.sweep_price);
         if (sx !== null && sy !== null && sy >= 12 && sy <= maxY) {
           const lx1 = Math.max(0, Math.min(sx, x1));
           if (x1 - lx1 >= 6) {
-            ctx.strokeStyle = b.side === 'LONG' ? 'rgba(38, 166, 154, 0.55)' : 'rgba(239, 83, 80, 0.55)';
-            ctx.setLineDash([2, 2]);
+            ctx.strokeStyle = '#dc2626';
+            ctx.lineWidth = 1;
             ctx.beginPath();
             ctx.moveTo(lx1, sy);
             ctx.lineTo(x1, sy);
             ctx.stroke();
-            ctx.setLineDash([]);
-            if (b.swept_label && x1 - lx1 >= 40) {
+            if (b.swept_label && x1 - lx1 >= 36) {
               ctx.font = '600 9px Inter, system-ui, sans-serif';
               const sw = ctx.measureText(b.swept_label).width;
-              const sPos = this.reserveLabelRect(Math.max(4, lx1 + 2), sy - 12, sw + 4, 11, 18, maxY, 12);
+              const sPos = this.reserveLabelRect(Math.max(4, lx1 + 2), sy - 11, sw + 4, 11, 18, maxY, 12);
               if (sPos) {
-                ctx.fillStyle = b.side === 'LONG' ? '#0d9488' : '#dc2626';
+                ctx.fillStyle = isLight ? '#111827' : '#e2e8f0';
                 ctx.fillText(b.swept_label, sPos.x + 2, sPos.y + 9);
               }
             }
@@ -1048,33 +1101,37 @@ export class ChartDrawingManager {
 
       const shortModel =
         b.model === 'Judas / Turtle Soup' ? 'Judas' : b.model === 'Venom (BPR)' ? 'Venom' : b.model === 'OTE 0.705' ? 'OTE' : b.model;
-      let accent = '#3b82f6';
+      let textCol = isLight ? '#1e293b' : '#cbd5e1';
       let badge = `${shortModel} OPEN`;
       if (b.outcome === 'WIN') {
-        accent = '#10b981';
+        textCol = isLight ? '#0f766e' : '#34d399';
         badge = `${shortModel} +${b.hold_r.toFixed(1)}R`;
       } else if (b.outcome === 'TP1_THEN_SL') {
-        accent = '#f59e0b';
+        textCol = isLight ? '#b45309' : '#fbbf24';
         badge = `${shortModel} +0.5R BE`;
       } else if (b.outcome === 'LOSS') {
-        accent = '#ef4444';
+        textCol = isLight ? '#b91c1c' : '#f87171';
         badge = `${shortModel} -1.0R`;
       }
 
+      // Clean plain micro-caption anchored along top edge of bracket box with subtle borderless backing
       ctx.font = '600 9.5px Inter, system-ui, sans-serif';
       const tw = ctx.measureText(badge).width;
-      const pw = tw + 8;
-      const bx = Math.max(6, Math.min(maxDrawW - pw - 4, x1 + 2));
-      const anchorY = b.outcome === 'WIN' ? clampY(yTp2) : b.outcome === 'LOSS' ? clampY(yStop) : clampY(yEntry);
-      const slot = this.reserveLabelRect(bx, Math.max(18, Math.min(maxY - 16, anchorY - 8)), pw, 15, 18, maxY, 32);
+      const bx = Math.max(6, Math.min(maxDrawW - tw - 6, x1 + 2));
+      const boxTopY = Math.min(tpTop, slTop);
+      const slot = this.reserveLabelRect(bx, Math.max(18, boxTopY - 12), tw + 4, 12, 16, maxY, 24);
       if (slot) {
-        this.drawCompactTag(ctx, slot.x, slot.y + 8, badge, accent);
+        ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.78)' : 'rgba(17, 19, 23, 0.78)';
+        ctx.fillRect(slot.x, slot.y, tw + 3, 12);
+        ctx.fillStyle = textCol;
+        ctx.fillText(badge, slot.x + 1, slot.y + 9.5);
       }
       ctx.restore();
     }
   }
 
   private drawSessions(ctx: CanvasRenderingContext2D, maxDrawW: number, h: number, sessions: IctSession[]) {
+    const isLight = this.opts.getTheme() === 'light';
     for (const s of sessions) {
       const x1 = this.timeToX(s.t1);
       const x2Raw = this.timeToX(s.t2);
@@ -1099,9 +1156,13 @@ export class ChartDrawingManager {
         fill = 'rgba(245, 158, 11, 0.07)';
         stroke = 'rgba(245, 158, 11, 0.45)';
         textCol = '#d97706';
+      } else if (s.kind === 'NY_PM') {
+        fill = 'rgba(139, 92, 246, 0.06)';
+        stroke = 'rgba(139, 92, 246, 0.40)';
+        textCol = '#7c3aed';
       }
-      if (this.opts.getTheme() === 'dark') {
-        textCol = s.kind === 'LONDON' ? '#60a5fa' : s.kind === 'NY' ? '#fbbf24' : '#f472b6';
+      if (!isLight) {
+        textCol = s.kind === 'LONDON' ? '#60a5fa' : s.kind === 'NY' ? '#fbbf24' : s.kind === 'NY_PM' ? '#a78bfa' : '#f472b6';
       }
 
       ctx.save();
@@ -1111,14 +1172,112 @@ export class ChartDrawingManager {
       ctx.lineWidth = 1;
       ctx.setLineDash([2, 2]);
       ctx.strokeRect(left, yTop, rw, rh);
+
+      // Dashed H/L extension lines up to sweep (tradeforopp / GTrader Killzones)
+      if (s.hi_ext_t2 && s.hi_ext_t2 > s.t2) {
+        const hx = Math.min(maxDrawW, this.timeToX(s.hi_ext_t2) ?? right);
+        if (hx > right + 4) {
+          ctx.beginPath();
+          ctx.moveTo(right, yTop);
+          ctx.lineTo(hx, yTop);
+          ctx.stroke();
+        }
+      }
+      if (s.lo_ext_t2 && s.lo_ext_t2 > s.t2) {
+        const lx = Math.min(maxDrawW, this.timeToX(s.lo_ext_t2) ?? right);
+        if (lx > right + 4) {
+          ctx.beginPath();
+          ctx.moveTo(right, yBot);
+          ctx.lineTo(lx, yBot);
+          ctx.stroke();
+        }
+      }
       ctx.setLineDash([]);
-      if (rw >= 34) {
+
+      if (rw >= 30) {
         ctx.font = '600 9.5px Inter, system-ui, sans-serif';
         ctx.fillStyle = textCol;
         const tw = ctx.measureText(s.name).width;
         const tx = Math.max(left + 2, Math.min(right - tw - 2, left + rw / 2 - tw / 2));
         const pos = this.reserveLabelRect(tx, yTop - 13, tw + 4, 12, 18, h - 20, 16);
         if (pos) ctx.fillText(s.name, pos.x, pos.y + 9);
+      }
+      ctx.restore();
+    }
+  }
+
+  private drawMacros(ctx: CanvasRenderingContext2D, maxDrawW: number, h: number, macros: IctMacro[]) {
+    const isLight = this.opts.getTheme() === 'light';
+    for (const m of macros) {
+      const x1 = this.timeToX(m.t1);
+      const x2Raw = this.timeToX(m.t2);
+      const yTop = this.priceToY(m.high);
+      const yBot = this.priceToY(m.low);
+      if (x1 === null || x2Raw === null || yTop === null || yBot === null) continue;
+      if (x2Raw < 0 || x1 > maxDrawW) continue;
+      const left = Math.max(0, x1);
+      const right = Math.min(maxDrawW, Math.max(left + 10, x2Raw));
+      const rw = right - left;
+      const rh = Math.max(6, Math.min(h - 10, yBot) - yTop);
+      if (rw < 6) continue;
+
+      let fill = 'rgba(34, 211, 238, 0.14)';
+      let stroke = 'rgba(14, 165, 233, 0.45)';
+      let textCol = isLight ? '#0369a1' : '#38bdf8';
+      if (m.name.includes('AM 2') || m.name.includes('Open')) {
+        fill = 'rgba(244, 63, 94, 0.14)';
+        stroke = 'rgba(244, 63, 94, 0.42)';
+        textCol = isLight ? '#be123c' : '#fb7185';
+      } else if (m.kind === 'NY_LUNCH') {
+        fill = 'rgba(129, 140, 248, 0.14)';
+        stroke = 'rgba(99, 102, 241, 0.42)';
+        textCol = isLight ? '#4338ca' : '#a5b4fc';
+      } else if (m.kind === 'NY_PM') {
+        fill = 'rgba(34, 197, 94, 0.14)';
+        stroke = 'rgba(22, 163, 74, 0.42)';
+        textCol = isLight ? '#15803d' : '#4ade80';
+      } else if (m.kind === 'LONDON') {
+        fill = 'rgba(56, 189, 248, 0.14)';
+        stroke = 'rgba(2, 132, 199, 0.42)';
+        textCol = isLight ? '#0284c7' : '#7dd3fc';
+      }
+
+      ctx.save();
+      ctx.fillStyle = fill;
+      ctx.fillRect(left, yTop, rw, rh);
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 0.9;
+      ctx.setLineDash([2, 2]);
+      ctx.strokeRect(left, yTop, rw, rh);
+
+      ctx.setLineDash([3, 3]);
+      if (m.hi_ext_t2 && m.hi_ext_t2 > m.t2) {
+        const hx = Math.min(maxDrawW, this.timeToX(m.hi_ext_t2) ?? right);
+        if (hx > right + 4) {
+          ctx.beginPath();
+          ctx.moveTo(right, yTop);
+          ctx.lineTo(hx, yTop);
+          ctx.stroke();
+        }
+      }
+      if (m.lo_ext_t2 && m.lo_ext_t2 > m.t2) {
+        const lx = Math.min(maxDrawW, this.timeToX(m.lo_ext_t2) ?? right);
+        if (lx > right + 4) {
+          ctx.beginPath();
+          ctx.moveTo(right, yBot);
+          ctx.lineTo(lx, yBot);
+          ctx.stroke();
+        }
+      }
+      ctx.setLineDash([]);
+
+      if (rw >= 18) {
+        ctx.font = '600 9px Inter, system-ui, sans-serif';
+        ctx.fillStyle = textCol;
+        const tw = ctx.measureText(m.name).width;
+        const tx = Math.max(left, Math.min(maxDrawW - tw - 2, left + rw / 2 - tw / 2));
+        const pos = this.reserveLabelRect(tx, yTop - 12, tw + 4, 11, 18, h - 20, 16);
+        if (pos) ctx.fillText(m.name, pos.x, pos.y + 9);
       }
       ctx.restore();
     }
@@ -1137,36 +1296,27 @@ export class ChartDrawingManager {
     const rectH = Math.max(2, yBot - yTop);
     if (rectW < 6) return;
 
-    let fill = 'rgba(75, 139, 255, 0.12)';
-    let midCol = 'rgba(75, 139, 255, 0.45)';
+    const isLight = this.opts.getTheme() === 'light';
+    let fill = 'rgba(245, 180, 120, 0.20)';
+    let midCol = isLight ? 'rgba(71, 85, 105, 0.55)' : 'rgba(203, 213, 225, 0.50)';
     if (z.color) {
       fill = z.color;
-      midCol = z.color;
     } else if (z.kind === 'UNICORN') {
-      fill = 'rgba(139, 92, 246, 0.16)';
-      midCol = 'rgba(139, 92, 246, 0.50)';
+      fill = 'rgba(56, 189, 248, 0.16)';
     } else if (z.kind === 'BPR') {
-      fill = 'rgba(236, 72, 153, 0.14)';
-      midCol = 'rgba(236, 72, 153, 0.48)';
+      fill = 'rgba(139, 92, 246, 0.16)';
     } else if (z.kind === 'OB' || z.kind === 'BB') {
-      fill = z.direction === 'BULL' ? 'rgba(245, 158, 11, 0.14)' : 'rgba(239, 83, 80, 0.13)';
-      midCol = z.direction === 'BULL' ? 'rgba(217, 119, 6, 0.48)' : 'rgba(220, 38, 38, 0.45)';
-    } else if (z.direction === 'BULL') {
-      fill = 'rgba(38, 166, 154, 0.13)';
-      midCol = 'rgba(13, 148, 136, 0.46)';
-    } else if (z.direction === 'BEAR') {
-      fill = 'rgba(239, 83, 80, 0.12)';
-      midCol = 'rgba(220, 38, 38, 0.44)';
+      fill = 'rgba(244, 114, 182, 0.16)';
     }
 
     ctx.save();
     ctx.fillStyle = fill;
     ctx.fillRect(left, yTop, rectW, rectH);
-    if (z.show_midline !== false && rectH >= 12) {
+    if (z.show_midline !== false && rectH >= 10) {
       const yMid = (yTop + yBot) / 2;
       ctx.strokeStyle = midCol;
       ctx.lineWidth = 0.85;
-      ctx.setLineDash([4, 3]);
+      ctx.setLineDash([3, 3]);
       ctx.beginPath();
       ctx.moveTo(left, yMid);
       ctx.lineTo(left + rectW, yMid);
@@ -1174,6 +1324,17 @@ export class ChartDrawingManager {
       ctx.setLineDash([]);
     }
     ctx.restore();
+  }
+
+  private shortZoneTag(z: IctZone): string {
+    const raw = (z.label || z.kind || '').trim();
+    if (raw.includes('Unicorn')) return 'Unicorn';
+    if (raw.includes('BPR')) return 'Venom';
+    if (raw.includes('iFVG')) return 'iFVG';
+    if (raw.includes('FVG')) return 'FVG';
+    if (raw.includes('BB')) return 'BB';
+    if (raw.includes('OB')) return 'OB';
+    return raw || z.kind;
   }
 
   private drawZoneLabel(ctx: CanvasRenderingContext2D, maxDrawW: number, maxY: number, z: IctZone) {
@@ -1186,9 +1347,9 @@ export class ChartDrawingManager {
     const right = Math.min(maxDrawW, x2Raw !== null ? Math.max(left + 14, x2Raw) : maxDrawW);
     const rectW = right - left;
     const rectH = yBot - yTop;
-    if (rectH < 11 || rectW < 36) return;
+    if (rectH < 10 || rectW < 28) return;
 
-    const shortLabel = z.label.replace(' FVG', '').trim() || z.kind;
+    const shortLabel = this.shortZoneTag(z);
     ctx.save();
     ctx.font = '600 9.5px Inter, system-ui, sans-serif';
     const tw = ctx.measureText(shortLabel).width;
@@ -1196,7 +1357,7 @@ export class ChartDrawingManager {
     const ly = (yTop + yBot) / 2 - 6;
     const slot = this.reserveLabelRect(lx, ly, tw + 4, 12, 20, maxY, 16);
     if (slot) {
-      ctx.fillStyle = this.opts.getTheme() === 'light' ? 'rgba(31, 41, 55, 0.82)' : 'rgba(229, 231, 235, 0.82)';
+      ctx.fillStyle = this.opts.getTheme() === 'light' ? 'rgba(17, 24, 39, 0.85)' : 'rgba(229, 231, 235, 0.85)';
       ctx.fillText(shortLabel, slot.x + 2, slot.y + 9.5);
     }
     ctx.restore();
@@ -1205,32 +1366,40 @@ export class ChartDrawingManager {
   private drawLevelLine(ctx: CanvasRenderingContext2D, maxDrawW: number, maxY: number, lv: IctLevel) {
     const y = this.priceToY(lv.price);
     if (y === null || y < 12 || y > maxY) return;
+    const candles = this.opts.getCandles();
+    const lastCandleT = candles.length ? candles[candles.length - 1].time : 0;
     const x1 = Math.max(0, lv.t1 ? (this.timeToX(lv.t1) ?? 0) : 0);
-    const x2 = lv.t2 ? Math.min(maxDrawW, Math.max(x1 + 30, this.timeToX(lv.t2) ?? maxDrawW)) : maxDrawW;
+    const rawX2 = lv.t2 ? (this.timeToX(lv.t2) ?? maxDrawW) : maxDrawW;
+    // Extend active unswept levels cleanly into rightOffset whitespace away from latest candle
+    const isActiveEnd = !lv.t2 || (lastCandleT > 0 && lv.t2 >= lastCandleT);
+    const x2 = isActiveEnd
+      ? Math.min(maxDrawW - 2, Math.max(x1 + 24, rawX2 + 54))
+      : Math.min(maxDrawW - 2, Math.max(x1 + 24, rawX2));
     if (x2 <= x1 + 6) return;
 
-    const label = `${lv.label} ${lv.price.toFixed(this.opts.getPrecision())}`;
-    const col = lv.color || '#4b8bff';
+    const isLight = this.opts.getTheme() === 'light';
+    const label = lv.label;
+    const col = lv.color || '#dc2626';
     ctx.save();
-    ctx.font = '600 10px Inter, system-ui, sans-serif';
+    ctx.font = '600 9.5px Inter, system-ui, sans-serif';
     const tw = ctx.measureText(label).width;
-    const lineEnd = Math.max(x1 + 12, x2 - tw - 10);
+    const lineEnd = Math.max(x1 + 12, x2 - tw - 8);
 
     ctx.strokeStyle = col;
-    ctx.lineWidth = 1.05;
-    if (lv.style === 'dashed') ctx.setLineDash([4, 3]);
+    ctx.lineWidth = 1;
+    if (lv.style === 'dashed') ctx.setLineDash([3, 3]);
     ctx.beginPath();
     ctx.moveTo(x1, y);
     ctx.lineTo(lineEnd, y);
     ctx.stroke();
     ctx.setLineDash([]);
 
-    const slot = this.reserveLabelRect(lineEnd + 4, y - 7, tw + 6, 13, 18, maxY, 32);
+    const slot = this.reserveLabelRect(lineEnd + 4, y - 6, tw + 4, 12, 18, maxY, 24);
     if (slot) {
-      ctx.fillStyle = this.opts.getTheme() === 'light' ? 'rgba(255, 255, 255, 0.88)' : 'rgba(17, 19, 23, 0.86)';
-      ctx.fillRect(slot.x, slot.y, tw + 4, 13);
-      ctx.fillStyle = col;
-      ctx.fillText(label, slot.x + 2, slot.y + 10);
+      ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.78)' : 'rgba(17, 19, 23, 0.78)';
+      ctx.fillRect(slot.x, slot.y, tw + 3, 12);
+      ctx.fillStyle = isLight ? '#111827' : '#e2e8f0';
+      ctx.fillText(label, slot.x + 1, slot.y + 9.5);
     }
     ctx.restore();
   }
@@ -1241,30 +1410,29 @@ export class ChartDrawingManager {
     const y = this.priceToY(m.price);
     if (x1Raw === null || x2Raw === null || y === null || y < 14 || y > maxY) return;
     const x1 = Math.max(0, x1Raw);
-    const x2 = Math.min(maxDrawW, Math.max(x1 + 18, x2Raw));
-    if (x2 - x1 < 10 || x1 > maxDrawW) return;
+    const x2 = Math.min(maxDrawW, Math.max(x1 + 16, x2Raw));
+    if (x2 - x1 < 8 || x1 > maxDrawW) return;
 
+    const isLight = this.opts.getTheme() === 'light';
     const isBull = m.direction === 'BULL';
-    const color = isBull ? '#10b981' : '#ef4444';
+    const color = isLight ? '#111827' : '#e2e8f0';
     ctx.save();
     ctx.strokeStyle = color;
-    ctx.lineWidth = 1.15;
+    ctx.lineWidth = 1;
     ctx.beginPath();
-    // Short vertical swing notch + horizontal break line (GTrader style)
     ctx.moveTo(x1, y + (isBull ? 4 : -4));
     ctx.lineTo(x1, y);
     ctx.lineTo(x2, y);
     ctx.stroke();
 
     const shortTag = m.label.replace('Bull ', '').replace('Bear ', '');
-    ctx.font = '700 9.5px Inter, system-ui, sans-serif';
+    ctx.font = '600 9.5px Inter, system-ui, sans-serif';
     const tw = ctx.measureText(shortTag).width;
-    const lx = (x1 + x2) / 2 - tw / 2;
-    const ly = isBull ? y - 13 : y + 3;
-    const slot = this.reserveLabelRect(lx, ly, tw + 4, 12, 18, maxY, 16);
+    const tx = Math.min(maxDrawW - tw - 4, x2 + 3);
+    const slot = this.reserveLabelRect(tx, y - 6, tw + 4, 12, 16, maxY, 16);
     if (slot) {
       ctx.fillStyle = color;
-      ctx.fillText(shortTag, slot.x + 2, slot.y + 9.5);
+      ctx.fillText(shortTag, slot.x + 1, slot.y + 9.5);
     }
     ctx.restore();
   }

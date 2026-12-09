@@ -57,7 +57,7 @@ from tradingmcp.core.services.spot_feed_service import (
 from tradingmcp.core.services.yahoo_finance_service import get_price_async
 from tradingmcp.core.utils.validators import normalize_yahoo_symbol, yahoo_metal_futures
 
-_UA = "tradingmcp/1.2.0 chart-service"
+_UA = "tradingmcp/1.4.0 chart-service"
 _YF_BASE = "https://query1.finance.yahoo.com/v8/finance/chart"
 _TIMEOUT = 15
 _MAX_CHART_BARS = 600
@@ -79,10 +79,11 @@ VALID_INDICATORS = (
     "ict",
     "pd_ote",
     "sessions",
+    "macros",
     "auto_setup",
     "brackets",
 )
-DEFAULT_INDICATORS = ("ema20", "ema50", "volume", "rsi", "ict", "brackets")
+DEFAULT_INDICATORS = ("volume", "rsi", "ict", "brackets")
 DEFAULT_WATCHLIST = ["BTC-USD", "XAUUSD", "ETH-USD", "EURUSD=X", "NVDA", "AAPL", "SPY"]
 
 
@@ -463,7 +464,7 @@ def get_chart_data(
     symbol: str = "BTC-USD",
     period: str = "6mo",
     interval: str = "1d",
-    indicators: Union[str, list[str], tuple[str, ...], None] = "ema20,ema50,volume,rsi,ict,brackets",
+    indicators: Union[str, list[str], tuple[str, ...], None] = "volume,rsi,ict,brackets",
     strategy: Optional[str] = None,
     exchange: Optional[str] = None,
     source: str = "auto",
@@ -820,7 +821,7 @@ def get_chart_data(
 
     full_ict = detect_ict_structure(all_candles, precision=precision, interval=eff_interval)
     five_questions = full_ict.get("five_questions")
-    ict_payload = full_ict if any(k in active_indicators for k in ("ict", "pd_ote", "sessions", "auto_setup", "brackets")) else None
+    ict_payload = full_ict if any(k in active_indicators for k in ("ict", "pd_ote", "sessions", "macros", "auto_setup", "brackets")) else None
     agent_annotations = normalize_annotations(annotations)
 
     return {

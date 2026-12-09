@@ -50,24 +50,29 @@ def _detect_3bar_swings(candles: list[dict[str, Any]], precision: int) -> list[d
     return swings
 
 
-def _compute_pdh_pdl(candles: list[dict[str, Any]], precision: int) -> tuple[Optional[float], Optional[float]]:
+def _compute_pdh_pdl(candles: list[dict[str, Any]], precision: int) -> tuple[Optional[float], Optional[float], Optional[int], Optional[int]]:
     if not candles:
-        return None, None
-    by_day: dict[str, tuple[float, float]] = {}
+        return None, None, None, None
+    by_day: dict[str, tuple[float, float, int, int]] = {}
     day_order: list[str] = []
     for b in candles:
         d = datetime.fromtimestamp(b["time"], tz=timezone.utc).strftime("%Y-%m-%d")
+        hi, lo, t_val = float(b["high"]), float(b["low"]), int(b["time"])
         if d not in by_day:
-            by_day[d] = (b["high"], b["low"])
+            by_day[d] = (hi, lo, t_val, t_val)
             day_order.append(d)
         else:
-            hi, lo = by_day[d]
-            by_day[d] = (max(hi, b["high"]), min(lo, b["low"]))
+            p_hi, p_lo, t_hi, t_lo = by_day[d]
+            if hi > p_hi:
+                p_hi, t_hi = hi, t_val
+            if lo < p_lo:
+                p_lo, t_lo = lo, t_val
+            by_day[d] = (p_hi, p_lo, t_hi, t_lo)
     if len(day_order) < 2:
-        return None, None
+        return None, None, None, None
     prev_day = day_order[-2]
-    pdh, pdl = by_day[prev_day]
-    return _r(pdh, precision), _r(pdl, precision)
+    pdh, pdl, pdh_t, pdl_t = by_day[prev_day]
+    return _r(pdh, precision), _r(pdl, precision), pdh_t, pdl_t
 
 
 def _detect_fvgs_and_bpr(
@@ -79,23 +84,26 @@ def _detect_fvgs_and_bpr(
     if len(candles) < 5:
         return fvgs, []
 
-    last_time = candles[-1]["time"]
+    last_time = int(candles[-1]["time"])
+    bar_step = max(60, int(candles[-1]["time"]) - int(candles[-2]["time"]))
+    max_span = bar_step * 18
     min_idx = max(2, len(candles) - 160)
     for i in range(min_idx, len(candles)):
         c1, c3 = candles[i - 2], candles[i]
         atr_ref = atr_vals[i] if i < len(atr_vals) and atr_vals[i] else max(1e-6, abs(candles[i]["high"] - candles[i]["low"]))
-        min_gap = atr_ref * 0.30
+        min_gap = atr_ref * 0.35
 
         if c3["low"] > c1["high"] + min_gap:
             top = _r(c3["low"], precision)
             bot = _r(c1["high"], precision)
+            t1 = int(c1["time"])
             fvgs.append({
                 "kind": "FVG",
                 "direction": "BULL",
                 "label": "BISI FVG",
                 "idx": i,
-                "t1": c1["time"],
-                "t2": last_time,
+                "t1": t1,
+                "t2": min(last_time, t1 + max_span),
                 "top": top,
                 "bottom": bot,
                 "mid": _r((top + bot) / 2.0, precision),
@@ -105,13 +113,14 @@ def _detect_fvgs_and_bpr(
         elif c3["high"] < c1["low"] - min_gap:
             top = _r(c1["low"], precision)
             bot = _r(c3["high"], precision)
+            t1 = int(c1["time"])
             fvgs.append({
                 "kind": "FVG",
                 "direction": "BEAR",
                 "label": "SIBI FVG",
                 "idx": i,
-                "t1": c1["time"],
-                "t2": last_time,
+                "t1": t1,
+                "t2": min(last_time, t1 + max_span),
                 "top": top,
                 "bottom": bot,
                 "mid": _r((top + bot) / 2.0, precision),
@@ -121,8 +130,10 @@ def _detect_fvgs_and_bpr(
 
     # Track inversion (iFVG) and full mitigation over subsequent bars
     for f in fvgs:
+        f_cap = min(last_time, f["t1"] + max_span)
         for k in range(f["idx"] + 1, len(candles)):
             bar = candles[k]
+            bar_t = int(bar["time"])
             if f["direction"] == "BULL" and not f["inverted"]:
                 if bar["close"] < f["bottom"]:
                     f["inverted"] = True
@@ -131,7 +142,7 @@ def _detect_fvgs_and_bpr(
                     f["label"] = "Bear iFVG"
                 elif bar["low"] <= f["bottom"]:
                     f["mitigated"] = True
-                    f["t2"] = bar["time"]
+                    f["t2"] = min(f_cap, bar_t)
                     break
             elif f["direction"] == "BEAR" and not f["inverted"]:
                 if bar["close"] > f["top"]:
@@ -141,17 +152,16 @@ def _detect_fvgs_and_bpr(
                     f["label"] = "Bull iFVG"
                 elif bar["high"] >= f["top"]:
                     f["mitigated"] = True
-                    f["t2"] = bar["time"]
+                    f["t2"] = min(f_cap, bar_t)
                     break
             else:
-                # Already inverted; check if re-broken
                 if f["direction"] == "BEAR" and bar["close"] > f["top"]:
                     f["mitigated"] = True
-                    f["t2"] = bar["time"]
+                    f["t2"] = min(f_cap, bar_t)
                     break
                 elif f["direction"] == "BULL" and bar["close"] < f["bottom"]:
                     f["mitigated"] = True
-                    f["t2"] = bar["time"]
+                    f["t2"] = min(f_cap, bar_t)
                     break
 
     # Detect Balanced Price Ranges (overlapping recent Bull + Bear FVGs)
@@ -168,12 +178,13 @@ def _detect_fvgs_and_bpr(
             ov_top = min(fa["top"], fb["top"])
             ov_bot = max(fa["bottom"], fb["bottom"])
             if ov_top > ov_bot:
+                t1 = min(fa["t1"], fb["t1"])
                 bprs.append({
                     "kind": "BPR",
                     "direction": fb["direction"],
                     "label": "BPR",
-                    "t1": min(fa["t1"], fb["t1"]),
-                    "t2": last_time,
+                    "t1": t1,
+                    "t2": min(last_time, t1 + max_span),
                     "top": _r(ov_top, precision),
                     "bottom": _r(ov_bot, precision),
                     "mid": _r((ov_top + ov_bot) / 2.0, precision),
@@ -185,7 +196,6 @@ def _detect_fvgs_and_bpr(
         if not f["mitigated"]
     ]
     if not active_fvgs:
-        # Fallback to single freshest un-rebroken iFVG or latest FVG
         inv = [f for f in fvgs if f["inverted"]]
         pool = inv[-1:] if inv else fvgs[-1:]
         active_fvgs = [{k: v for k, v in f.items() if k != "idx"} for f in pool]
@@ -203,7 +213,9 @@ def _detect_order_blocks_and_breakers(
 
     bodies = [abs(b["close"] - b["open"]) for b in candles]
     avg_body = sum(bodies[-60:]) / max(1, len(bodies[-60:]))
-    last_time = candles[-1]["time"]
+    last_time = int(candles[-1]["time"])
+    bar_step = max(60, int(candles[-1]["time"]) - int(candles[-2]["time"]))
+    max_span = bar_step * 18
     start_idx = max(1, len(candles) - 160)
 
     for i in range(start_idx, len(candles) - 2):
@@ -214,6 +226,7 @@ def _detect_order_blocks_and_breakers(
         if nxt_body < avg_body * 1.15:
             continue
 
+        t1 = int(cur["time"])
         # Bullish OB: bearish candle followed by strong bullish displacement
         if cur["close"] < cur["open"] and nxt["close"] > nxt["open"] and nxt2["close"] > cur["high"]:
             top = _r(cur["open"], precision)
@@ -224,8 +237,8 @@ def _detect_order_blocks_and_breakers(
                     "direction": "BULL",
                     "label": "Bull OB",
                     "idx": i,
-                    "t1": cur["time"],
-                    "t2": last_time,
+                    "t1": t1,
+                    "t2": min(last_time, t1 + max_span),
                     "top": top,
                     "bottom": bot,
                     "mid": _r((top + bot) / 2.0, precision),
@@ -241,66 +254,119 @@ def _detect_order_blocks_and_breakers(
                     "direction": "BEAR",
                     "label": "Bear OB",
                     "idx": i,
-                    "t1": cur["time"],
-                    "t2": last_time,
+                    "t1": t1,
+                    "t2": min(last_time, t1 + max_span),
                     "top": top,
                     "bottom": bot,
                     "mid": _r((top + bot) / 2.0, precision),
                     "unicorn": False,
                 })
 
-    # Upgrade breached OBs into Breaker Blocks (BB) and detect Unicorn overlap (BB + FVG)
+    # Upgrade breached OBs into Breaker Blocks (BB), track retest mitigation, and detect Unicorn (BB + FVG)
     cleaned: list[dict[str, Any]] = []
     for ob in obs[-20:]:
         broken_dir: Optional[str] = None
+        broken_at: Optional[int] = None
+        ob_cap = min(last_time, ob["t1"] + max_span)
         for k in range(ob["idx"] + 3, len(candles)):
             c = candles[k]["close"]
             if ob["direction"] == "BULL" and c < ob["bottom"]:
                 broken_dir = "BEAR"
+                broken_at = k
                 break
             if ob["direction"] == "BEAR" and c > ob["top"]:
                 broken_dir = "BULL"
+                broken_at = k
                 break
-        if broken_dir:
+        if broken_dir and broken_at is not None:
             ob["kind"] = "BB"
             ob["direction"] = broken_dir
             ob["label"] = f"{'Bull' if broken_dir == 'BULL' else 'Bear'} BB"
+            for k in range(broken_at + 1, len(candles)):
+                bar = candles[k]
+                if (broken_dir == "BULL" and bar["low"] <= ob["top"]) or (broken_dir == "BEAR" and bar["high"] >= ob["bottom"]):
+                    ob["t2"] = min(ob_cap, int(bar["time"]))
+                    break
             for f in fvgs:
                 if f["direction"] == broken_dir and min(ob["top"], f["top"]) > max(ob["bottom"], f["bottom"]):
                     ob["kind"] = "UNICORN"
                     ob["unicorn"] = True
                     ob["label"] = f"{'Bull' if broken_dir == 'BULL' else 'Bear'} Unicorn"
                     break
+        else:
+            for k in range(ob["idx"] + 3, len(candles)):
+                bar = candles[k]
+                if (ob["direction"] == "BULL" and bar["low"] <= ob["top"]) or (ob["direction"] == "BEAR" and bar["high"] >= ob["bottom"]):
+                    ob["t2"] = min(ob_cap, int(bar["time"]))
+                    break
         cleaned.append({k: v for k, v in ob.items() if k != "idx"})
 
     return cleaned[-2:]
 
 
-def _prune_overlapping_zones(zones: list[dict[str, Any]], max_total: int = 4) -> list[dict[str, Any]]:
-    """Keep top-priority, non-overlapping ICT zones so boxes stay legible."""
-    priority = {"UNICORN": 5, "BPR": 4, "BB": 3, "OB": 2, "iFVG": 1, "FVG": 0}
-    ordered = sorted(
-        zones,
-        key=lambda z: (priority.get(str(z.get("kind") or ""), 0), int(z.get("t1") or 0)),
-        reverse=True,
-    )
+def _prune_overlapping_zones(
+    zones: list[dict[str, Any]],
+    max_total: int = 2,
+    cur_close: Optional[float] = None,
+    atr_ref: Optional[float] = None,
+    recent_after_time: Optional[int] = None,
+) -> list[dict[str, Any]]:
+    """Keep top-priority, localized, non-overlapping ICT zones (max 1 Bull + 1 Bear near live price)."""
+    priority = {"UNICORN": 5, "BPR": 4, "FVG": 3, "BB": 2, "OB": 1, "iFVG": 0}
+    atr = max(float(atr_ref), 1e-6) if atr_ref is not None else None
+
+    def _score(z: dict[str, Any]) -> tuple[int, int, int, float, int]:
+        in_window = 1 if (recent_after_time is None or int(z.get("t1") or 0) >= recent_after_time) else 0
+        near_price = 1
+        neg_dist = 0.0
+        if cur_close is not None and atr is not None:
+            dist = abs(float(z.get("mid", (float(z["top"]) + float(z["bottom"])) / 2.0)) - cur_close)
+            near_price = 1 if dist <= atr * 4.5 else 0
+            neg_dist = -dist
+        return (
+            in_window,
+            near_price,
+            priority.get(str(z.get("kind") or ""), 0),
+            neg_dist,
+            int(z.get("t1") or 0),
+        )
+
+    ordered = sorted(zones, key=_score, reverse=True)
     kept: list[dict[str, Any]] = []
-    for cand in ordered:
+    seen_dirs: set[str] = set()
+
+    def _overlaps(cand: dict[str, Any]) -> bool:
         c_top = float(cand["top"])
         c_bot = float(cand["bottom"])
         c_h = max(1e-9, c_top - c_bot)
-        overlaps = False
         for k in kept:
             k_top = float(k["top"])
             k_bot = float(k["bottom"])
             ov = min(c_top, k_top) - max(c_bot, k_bot)
             if ov > 0 and (ov / min(c_h, max(1e-9, k_top - k_bot))) >= 0.45:
-                overlaps = True
-                break
-        if not overlaps:
+                return True
+        return False
+
+    # Pass 1: pick at most 1 best BULL and 1 best BEAR PDA zone
+    for cand in ordered:
+        d = str(cand.get("direction") or "")
+        if d in seen_dirs or _overlaps(cand):
+            continue
+        kept.append(cand)
+        if d:
+            seen_dirs.add(d)
+        if len(kept) >= max_total:
+            break
+
+    # Pass 2: fill remaining budget if only one direction was present
+    if len(kept) < max_total:
+        for cand in ordered:
+            if cand in kept or _overlaps(cand):
+                continue
             kept.append(cand)
             if len(kept) >= max_total:
                 break
+
     kept.sort(key=lambda z: int(z.get("t1") or 0))
     return kept
 
@@ -342,16 +408,17 @@ def _detect_sessions(
     interval: str,
     precision: int,
 ) -> list[dict[str, Any]]:
-    """Detect ICT Asia (19:00-00:00), London (02:00-05:00), and NY (08:00-11:00) EST Killzones."""
+    """Detect GTrader ICT Asia (19:00-00:00), London (02:00-05:00), NY AM (08:00-11:00), and NY PM (13:30-15:00) EST Killzones."""
     if interval not in {"5m", "15m", "30m", "1h"} or not candles:
         return []
     ny_tz = ZoneInfo("America/New_York")
     buckets: dict[tuple[str, str], dict[str, Any]] = {}
     day_order: list[str] = []
 
-    for b in candles:
+    for idx, b in enumerate(candles):
         ny_dt = datetime.fromtimestamp(b["time"], tz=timezone.utc).astimezone(ny_tz)
-        hr = ny_dt.hour
+        hr, mn = ny_dt.hour, ny_dt.minute
+        mins = hr * 60 + mn
         kind: Optional[str] = None
         name = ""
         trade_day = ny_dt.strftime("%Y-%m-%d")
@@ -360,12 +427,15 @@ def _detect_sessions(
             kind = "ASIA"
             name = "Asia"
             trade_day = (ny_dt + timedelta(days=1)).strftime("%Y-%m-%d")
-        elif 2 <= hr < 5:
+        elif 120 <= mins < 300:
             kind = "LONDON"
             name = "London"
-        elif 8 <= hr < 11:
+        elif 480 <= mins < 660:
             kind = "NY"
             name = "New York"
+        elif 810 <= mins < 900:
+            kind = "NY_PM"
+            name = "NY PM"
 
         if not kind:
             continue
@@ -378,34 +448,134 @@ def _detect_sessions(
                 "name": name,
                 "kind": kind,
                 "day": trade_day,
-                "t1": b["time"],
-                "t2": b["time"],
+                "t1": int(b["time"]),
+                "t2": int(b["time"]),
+                "end_idx": idx,
                 "high": float(b["high"]),
                 "low": float(b["low"]),
                 "count": 1,
             }
         else:
-            entry["t2"] = b["time"]
+            entry["t2"] = int(b["time"])
+            entry["end_idx"] = idx
             entry["high"] = max(entry["high"], float(b["high"]))
             entry["low"] = min(entry["low"], float(b["low"]))
             entry["count"] += 1
 
     recent_days = set(day_order[-2:])
     min_bars = 1 if interval == "1h" else 2
+    last_time = int(candles[-1]["time"])
     sessions: list[dict[str, Any]] = []
     for (_, _), entry in buckets.items():
         if entry["day"] not in recent_days or entry["count"] < min_bars:
             continue
+        hi, lo = float(entry["high"]), float(entry["low"])
+        hi_ext_t2 = last_time
+        lo_ext_t2 = last_time
+        for k in range(entry["end_idx"] + 1, len(candles)):
+            kb = candles[k]
+            if hi_ext_t2 == last_time and float(kb["high"]) > hi:
+                hi_ext_t2 = int(kb["time"])
+            if lo_ext_t2 == last_time and float(kb["low"]) < lo:
+                lo_ext_t2 = int(kb["time"])
+            if hi_ext_t2 != last_time and lo_ext_t2 != last_time:
+                break
         sessions.append({
             "name": entry["name"],
             "kind": entry["kind"],
             "t1": entry["t1"],
             "t2": entry["t2"],
-            "high": _r(entry["high"], precision),
-            "low": _r(entry["low"], precision),
+            "high": _r(hi, precision),
+            "low": _r(lo, precision),
+            "hi_ext_t2": hi_ext_t2,
+            "lo_ext_t2": lo_ext_t2,
         })
     sessions.sort(key=lambda s: s["t1"])
     return sessions
+
+
+def _detect_macros(
+    candles: list[dict[str, Any]],
+    interval: str,
+    precision: int,
+) -> list[dict[str, Any]]:
+    """Detect GTrader-ICT All In One EST Macro time windows on 5m/15m charts."""
+    if interval not in {"5m", "15m"} or not candles:
+        return []
+    ny_tz = ZoneInfo("America/New_York")
+    bar_minutes = 15 if interval == "15m" else 5
+    bar_step = max(60, int(candles[-1]["time"]) - int(candles[-2]["time"])) if len(candles) >= 2 else bar_minutes * 60
+    last_time = int(candles[-1]["time"])
+
+    # (macro_id, display_name, kind, start_min_est, end_min_est)
+    macro_defs = (
+        ("LON_PRE", "London Pre", "LONDON", 150, 180),
+        ("LON_OPEN", "London Open", "LONDON", 210, 225),
+        ("LON_MID", "London Mid", "LONDON", 240, 270),
+        ("NY_PRE", "NY Pre", "NY_AM", 530, 550),
+        ("NY_AM_1", "NY AM 1", "NY_AM", 590, 610),
+        ("NY_AM_2", "NY AM 2", "NY_AM", 650, 670),
+        ("NY_LUNCH", "NY Lunch", "NY_LUNCH", 710, 730),
+        ("NY_PM", "NY PM", "NY_PM", 830, 850),
+        ("NY_CLOSE", "NY Close", "NY_PM", 915, 945),
+    )
+
+    buckets: dict[tuple[str, str], dict[str, Any]] = {}
+    for idx, b in enumerate(candles):
+        ny_dt = datetime.fromtimestamp(int(b["time"]), tz=timezone.utc).astimezone(ny_tz)
+        b_start = ny_dt.hour * 60 + ny_dt.minute
+        b_end = b_start + bar_minutes
+        ny_day = ny_dt.strftime("%Y-%m-%d")
+        for m_id, m_name, m_kind, w_start, w_end in macro_defs:
+            if b_start < w_end and b_end > w_start:
+                key = (ny_day, m_id)
+                entry = buckets.get(key)
+                if entry is None:
+                    buckets[key] = {
+                        "name": m_name,
+                        "kind": m_kind,
+                        "t1": int(b["time"]),
+                        "t2": int(b["time"]),
+                        "end_idx": idx,
+                        "high": float(b["high"]),
+                        "low": float(b["low"]),
+                    }
+                else:
+                    entry["t2"] = int(b["time"])
+                    entry["end_idx"] = idx
+                    entry["high"] = max(entry["high"], float(b["high"]))
+                    entry["low"] = min(entry["low"], float(b["low"]))
+                break
+
+    ordered = sorted(buckets.values(), key=lambda m: m["t1"])[-6:]
+    macros: list[dict[str, Any]] = []
+    for entry in ordered:
+        hi, lo = float(entry["high"]), float(entry["low"])
+        cap_t = min(last_time, entry["t2"] + bar_step * 24)
+        hi_ext_t2 = cap_t
+        lo_ext_t2 = cap_t
+        for k in range(entry["end_idx"] + 1, len(candles)):
+            kb = candles[k]
+            kt = int(kb["time"])
+            if kt > cap_t:
+                break
+            if hi_ext_t2 == cap_t and float(kb["high"]) > hi:
+                hi_ext_t2 = kt
+            if lo_ext_t2 == cap_t and float(kb["low"]) < lo:
+                lo_ext_t2 = kt
+            if hi_ext_t2 != cap_t and lo_ext_t2 != cap_t:
+                break
+        macros.append({
+            "name": entry["name"],
+            "kind": entry["kind"],
+            "t1": entry["t1"],
+            "t2": entry["t2"],
+            "high": _r(hi, precision),
+            "low": _r(lo, precision),
+            "hi_ext_t2": hi_ext_t2,
+            "lo_ext_t2": lo_ext_t2,
+        })
+    return macros
 
 
 def _detect_mss(
@@ -454,7 +624,7 @@ def _detect_mss(
                 "direction": "BEAR",
                 "label": f"Bear {label}",
             })
-    return events[-2:]
+    return events[-1:]
 
 
 def _compute_dealing_range(
@@ -1372,12 +1542,38 @@ def generate_historical_brackets(
     }
 
 
+def _compute_midnight_open(candles: list[dict[str, Any]], interval: str, precision: int) -> Optional[dict[str, Any]]:
+    """Find 00:00 EST Midnight Open on the latest NY trading day for intraday charts."""
+    if interval not in {"5m", "15m", "30m", "1h"} or not candles:
+        return None
+    ny_tz = ZoneInfo("America/New_York")
+    latest_ny_day = datetime.fromtimestamp(int(candles[-1]["time"]), tz=timezone.utc).astimezone(ny_tz).strftime("%Y-%m-%d")
+    for b in candles:
+        ny_dt = datetime.fromtimestamp(int(b["time"]), tz=timezone.utc).astimezone(ny_tz)
+        if ny_dt.strftime("%Y-%m-%d") == latest_ny_day and ny_dt.hour >= 0:
+            if ny_dt.hour == 0:
+                return {"price": _r(float(b["open"]), precision), "t1": int(b["time"])}
+    return None
+
+
+def _sweep_end_time(candles: list[dict[str, Any]], t1: int, price: float, is_high: bool, fallback_t2: int) -> int:
+    for b in candles:
+        bt = int(b["time"])
+        if bt <= t1:
+            continue
+        if is_high and float(b["high"]) > price:
+            return bt
+        if not is_high and float(b["low"]) < price:
+            return bt
+    return fallback_t2
+
+
 def detect_ict_structure(
     candles: list[dict[str, Any]],
     precision: int = 2,
     interval: str = "5m",
 ) -> dict[str, Any]:
-    """Compute ICT/SMC structure, Dealing Range OTE, and 5-Question Desk Read."""
+    """Compute ICT/SMC structure, Dealing Range OTE, Killzones, Macros, and 5-Question Desk Read."""
     if len(candles) < 12:
         return {
             "swings": [],
@@ -1385,6 +1581,7 @@ def detect_ict_structure(
             "zones": [],
             "mss": [],
             "sessions": [],
+            "macros": [],
             "dealing_range": None,
             "auto_setup": None,
             "historical_brackets": None,
@@ -1408,34 +1605,88 @@ def detect_ict_structure(
     raw_swings = _detect_3bar_swings(candles, precision)
     last_atr = next((float(v) for v in reversed(atr_vals) if v is not None), max(1e-6, closes[-1] * 0.001))
     swings = _filter_prominent_swings(raw_swings, last_atr, min_bar_gap=3)
-    pdh, pdl = _compute_pdh_pdl(candles, precision)
+    pdh, pdl, pdh_t, pdl_t = _compute_pdh_pdl(candles, precision)
     fvgs, bprs = _detect_fvgs_and_bpr(candles, atr_vals, precision)
     obs = _detect_order_blocks_and_breakers(candles, fvgs, precision)
     mss_events = _detect_mss(candles, swings, precision)
     dealing_range = _compute_dealing_range(candles, swings, precision)
     sessions = _detect_sessions(candles, interval, precision)
+    macros = _detect_macros(candles, interval, precision)
 
-    cur_close = candles[-1]["close"]
-    last_time = candles[-1]["time"]
-    first_time = candles[-min(120, len(candles))]["time"]
+    cur_close = float(candles[-1]["close"])
+    last_time = int(candles[-1]["time"])
+    recent_after = int(candles[-min(80, len(candles))]["time"])
 
-    # Nearest unswept BSL (above price) and SSL (below price) separated from live candle & PDH/PDL
+    # Clean GTrader liquidity lines (max 5 total, >= 0.8-1.2 ATR separated)
     levels: list[dict[str, Any]] = []
-    if pdh is not None:
-        levels.append({"price": pdh, "label": "PDH", "t1": first_time, "t2": last_time, "color": "#ef5350", "style": "dashed"})
-    if pdl is not None:
-        levels.append({"price": pdl, "label": "PDL", "t1": first_time, "t2": last_time, "color": "#26a69a", "style": "dashed"})
 
-    above_swings = [s for s in raw_swings if s["kind"] == "SH" and s["price"] >= cur_close + last_atr * 0.30]
-    below_swings = [s for s in raw_swings if s["kind"] == "SL" and s["price"] <= cur_close - last_atr * 0.30]
+    def _too_close(price: float, min_sep: float) -> bool:
+        return any(abs(price - float(lv["price"])) < min_sep for lv in levels)
+
+    if pdh is not None and pdh_t is not None:
+        levels.append({
+            "price": pdh,
+            "label": "PDH",
+            "t1": pdh_t,
+            "t2": _sweep_end_time(candles, pdh_t, pdh, True, last_time),
+            "color": "#dc2626",
+            "style": "solid",
+        })
+    if pdl is not None and pdl_t is not None:
+        levels.append({
+            "price": pdl,
+            "label": "PDL",
+            "t1": pdl_t,
+            "t2": _sweep_end_time(candles, pdl_t, pdl, False, last_time),
+            "color": "#dc2626",
+            "style": "solid",
+        })
+
+    # Latest completed/active Asia High/Low & London High/Low (kept clean like GTrader charts)
+    for kind, hi_lbl, lo_lbl in (("ASIA", "Asia high", "Asia low"), ("LONDON", "London high", "London low")):
+        matches = [s for s in sessions if s["kind"] == kind]
+        if not matches or len(levels) >= 5:
+            continue
+        s = matches[-1]
+        if len(levels) < 5 and not _too_close(float(s["high"]), last_atr * 0.8):
+            levels.append({
+                "price": s["high"],
+                "label": hi_lbl,
+                "t1": s["t1"],
+                "t2": s.get("hi_ext_t2", last_time),
+                "color": "#dc2626",
+                "style": "solid",
+            })
+        if len(levels) < 5 and not _too_close(float(s["low"]), last_atr * 0.8):
+            levels.append({
+                "price": s["low"],
+                "label": lo_lbl,
+                "t1": s["t1"],
+                "t2": s.get("lo_ext_t2", last_time),
+                "color": "#dc2626",
+                "style": "solid",
+            })
+
+    above_swings = [s for s in swings if s["kind"] == "SH" and s["price"] >= cur_close + last_atr * 1.2]
+    below_swings = [s for s in swings if s["kind"] == "SL" and s["price"] <= cur_close - last_atr * 1.2]
     bsl = min(above_swings, key=lambda s: s["price"]) if above_swings else None
     ssl = max(below_swings, key=lambda s: s["price"]) if below_swings else None
-    if bsl and (pdh is None or abs(bsl["price"] - pdh) >= last_atr * 0.40) and (pdl is None or abs(bsl["price"] - pdl) >= last_atr * 0.40):
-        levels.append({"price": bsl["price"], "label": "BSL", "t1": bsl["time"], "t2": last_time, "color": "#f59e0b", "style": "solid"})
-    if ssl and (pdl is None or abs(ssl["price"] - pdl) >= last_atr * 0.40) and (pdh is None or abs(ssl["price"] - pdh) >= last_atr * 0.40):
-        levels.append({"price": ssl["price"], "label": "SSL", "t1": ssl["time"], "t2": last_time, "color": "#38bdf8", "style": "solid"})
+    if bsl and len(levels) < 5 and not _too_close(float(bsl["price"]), last_atr * 0.9):
+        levels.append({"price": bsl["price"], "label": "BSL", "t1": bsl["time"], "t2": last_time, "color": "#dc2626", "style": "solid"})
+    if ssl and len(levels) < 5 and not _too_close(float(ssl["price"]), last_atr * 0.9):
+        levels.append({"price": ssl["price"], "label": "SSL", "t1": ssl["time"], "t2": last_time, "color": "#dc2626", "style": "solid"})
 
-    zones = _prune_overlapping_zones([*fvgs, *bprs, *obs], max_total=4)
+    mo = _compute_midnight_open(candles, interval, precision)
+    if mo is not None and not _too_close(float(mo["price"]), last_atr * 0.12):
+        levels.append({"price": mo["price"], "label": "00:00 Open", "t1": mo["t1"], "t2": last_time, "color": "#64748b", "style": "dashed"})
+
+    zones = _prune_overlapping_zones(
+        [*fvgs, *bprs, *obs],
+        max_total=2,
+        cur_close=cur_close,
+        atr_ref=last_atr,
+        recent_after_time=recent_after,
+    )
     auto_setup = _detect_auto_setup_concept(
         candles=candles,
         zones=zones,
@@ -1483,6 +1734,8 @@ def detect_ict_structure(
         lvl_parts.append(f"SSL {ssl['price']}")
     if pdh is not None and pdl is not None:
         lvl_parts.append(f"PDH {pdh} / PDL {pdl}")
+    if mo is not None:
+        lvl_parts.append(f"00:00 Open {mo['price']}")
     if dealing_range:
         lvl_parts.append(f"Eq {dealing_range['equilibrium']} / OTE {dealing_range['ote_705']}")
     q3 = ", ".join(lvl_parts) if lvl_parts else "Recent 3-bar swing extremes."
@@ -1507,6 +1760,7 @@ def detect_ict_structure(
         "zones": zones,
         "mss": mss_events,
         "sessions": sessions,
+        "macros": macros,
         "dealing_range": dealing_range,
         "auto_setup": auto_setup,
         "historical_brackets": historical_brackets,

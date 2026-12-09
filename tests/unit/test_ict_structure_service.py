@@ -67,12 +67,14 @@ def test_detect_ict_structure_extracts_swings_fvg_mss_pdh_and_five_q():
     assert "PDH" in lvl_labels
     assert "PDL" in lvl_labels
 
-    assert len(res["zones"]) <= 4
+    assert len(res["zones"]) <= 2
     zone_kinds = {z["kind"] for z in res["zones"]}
     assert "FVG" in zone_kinds or "iFVG" in zone_kinds
-    assert len(res["mss"]) >= 1
+    assert 0 <= len(res["mss"]) <= 1
     assert "sessions" in res
+    assert "macros" in res
     assert isinstance(res["sessions"], list)
+    assert isinstance(res["macros"], list)
 
     dr = res["dealing_range"]
     assert dr is not None
@@ -100,10 +102,16 @@ def test_detect_ict_structure_prunes_overlaps_and_extracts_killzone_sessions():
         price = c
 
     res = detect_ict_structure(bars, precision=2, interval="5m")
-    assert len(res["zones"]) <= 4
-    assert len(res["mss"]) <= 2
+    assert len(res["zones"]) <= 2
+    assert len(res["mss"]) <= 1
+    for z in res["zones"]:
+        assert z["t2"] - z["t1"] <= 18 * 300
     session_kinds = {s["kind"] for s in res["sessions"]}
     assert {"ASIA", "LONDON", "NY"}.issubset(session_kinds)
+    assert len(res["macros"]) >= 1
+    assert len(res["macros"]) <= 6
+    lvl_labels = {lv["label"] for lv in res["levels"]}
+    assert "00:00 Open" in lvl_labels
 
     # Verify non-overlap invariant (at most 45% vertical overlap among kept zones)
     zones = res["zones"]
@@ -114,13 +122,30 @@ def test_detect_ict_structure_prunes_overlaps_and_extracts_killzone_sessions():
             min_h = max(1e-9, min(za["top"] - za["bottom"], zb["top"] - zb["bottom"]))
             assert (ov / min_h) < 0.45
 
-    # Verify BSL/SSL stay strictly separated from last close
+    # Verify BSL/SSL stay >= 1.2 ATR separated from last close
+    from tradingmcp.core.services.indicators_calc import calc_atr
+
+    atr_vals = calc_atr(
+        [b["high"] for b in bars],
+        [b["low"] for b in bars],
+        [b["close"] for b in bars],
+        14,
+    )
+    last_atr = next(float(v) for v in reversed(atr_vals) if v is not None)
     last_close = bars[-1]["close"]
     for lv in res["levels"]:
         if lv["label"] == "BSL":
-            assert lv["price"] > last_close
+            assert lv["price"] >= round(last_close + last_atr * 1.2, 2) - 0.02
         elif lv["label"] == "SSL":
-            assert lv["price"] < last_close
+            assert lv["price"] <= round(last_close - last_atr * 1.2, 2) + 0.02
+
+    # Verify GTrader macro timeframe limit: active on 5m/15m, disabled on 1h/1d
+    res_15m = detect_ict_structure(bars[::3], precision=2, interval="15m")
+    assert len(res_15m["macros"]) >= 1
+    res_1h = detect_ict_structure(bars[::12], precision=2, interval="1h")
+    assert res_1h["macros"] == []
+    res_1d = detect_ict_structure(bars[:20], precision=2, interval="1d")
+    assert res_1d["macros"] == []
 
 
 def test_detect_auto_setup_concept_generates_valid_long_and_short_plans():
