@@ -433,6 +433,7 @@ def _chart_call_result(
     indicators: str,
     strategy: Optional[str],
     exchange: Optional[str],
+    source: str = "auto",
 ) -> CallToolResult:
     payload = get_chart_data(
         symbol=symbol,
@@ -441,6 +442,7 @@ def _chart_call_result(
         indicators=indicators,
         strategy=strategy,
         exchange=exchange,
+        source=source,
     )
     if not payload.get("ok"):
         err = payload.get("error") or {}
@@ -492,6 +494,7 @@ def trading_chart(
     indicators: str = "ema20,ema50,volume,rsi",
     strategy: Optional[str] = None,
     exchange: Optional[str] = None,
+    source: str = "auto",
 ) -> CallToolResult:
     """Open an interactive candlestick chart with indicators, smart-money read, and backtest markers.
 
@@ -501,15 +504,16 @@ def trading_chart(
     Args:
         symbol: Ticker or alias (BTC-USD, XAUUSD, EURUSD=X, AAPL, NVDA, COMI, THYAO.IS)
         period: History range: 1d | 5d | 1mo | 3mo | 6mo | 1y | 2y | 5y (default 6mo)
-        interval: Bar timeframe: 5m | 15m | 30m | 1h | 1d | 1wk (default 1d)
+        interval: Bar timeframe: 5m | 15m | 30m | 1h | 4h | 1d | 1wk (default 1d)
         indicators: Comma-separated overlays/oscillators: ema20, ema50, sma200,
             bollinger, supertrend, donchian, volume, rsi, macd, smart_money
         strategy: Optional strategy backtest overlay: rsi | bollinger | macd | ema_cross |
             supertrend | donchian | rsi_pullback | keltner_breakout | triple_ema
         exchange: Optional exchange mapping (EGX -> .CA, BIST -> .IS, TADAWUL -> .SR)
+        source: Feed routing: auto (Spot for metals & intraday crypto) | spot | yahoo
     """
     try:
-        return _chart_call_result(symbol, period, interval, indicators, strategy, exchange)
+        return _chart_call_result(symbol, period, interval, indicators, strategy, exchange, source)
     except Exception as e:
         err = exception_to_envelope(e, context="trading_chart")
         return CallToolResult(
@@ -535,10 +539,11 @@ def app_chart_data(
     indicators: str = "ema20,ema50,volume,rsi",
     strategy: Optional[str] = None,
     exchange: Optional[str] = None,
+    source: str = "auto",
 ) -> CallToolResult:
     """App-only chart loader invoked by the interactive chart UI when switching tickers or indicators."""
     try:
-        return _chart_call_result(symbol, period, interval, indicators, strategy, exchange)
+        return _chart_call_result(symbol, period, interval, indicators, strategy, exchange, source)
     except Exception as e:
         err = exception_to_envelope(e, context="app_chart_data")
         return CallToolResult(

@@ -1,8 +1,9 @@
 """Interactive chart data service for TradingMCP Antigravity MCP App.
 
-Fetches Yahoo Finance OHLCV candles, computes technical overlays and oscillators
-using pure-Python indicators, attaches smart-money decomposition when requested,
-and maps strategy backtest signals onto chart timestamps.
+Combines public Spot/Perp feeds (Hyperliquid candleSnapshot, Swissquote BBO
+interbank spot) with Yahoo Finance OHLCV, continuous-futures rollover repair,
+spot basis alignment, pure-Python indicators, smart-money decomposition, and
+in-memory strategy backtest overlays.
 """
 from __future__ import annotations
 
@@ -14,8 +15,15 @@ from typing import Any, Optional, Union
 
 from tradingmcp.core.errors import ErrorCode, make_error
 from tradingmcp.core.services.backtest_service import (
+    _SMA200_MIN_BARS,
+    _SMA200_STRATEGIES,
     _STRATEGY_LABELS,
-    run_backtest,
+    _STRATEGY_MAP,
+    _apply_costs,
+    _build_equity_curve,
+    _build_trade_log,
+    _buy_and_hold_return,
+    _calc_metrics,
 )
 from tradingmcp.core.services.indicators_calc import (
     calc_bollinger,
@@ -33,16 +41,27 @@ from tradingmcp.core.services.smart_money_service import (
     compute_smart_money_composite,
     yahoo_symbol_for,
 )
+from tradingmcp.core.services.spot_feed_service import (
+    align_candles_to_spot,
+    back_adjust_futures_rollover,
+    fetch_hyperliquid_candles,
+    fetch_swissquote_spot,
+    read_optional_mt5_spot,
+    resolve_crypto_hl_coin,
+    resolve_spot_metal_spec,
+    resolve_swissquote_fx_pair,
+)
 from tradingmcp.core.services.yahoo_finance_service import get_price_async
 from tradingmcp.core.utils.validators import normalize_yahoo_symbol, yahoo_metal_futures
 
-_UA = "tradingmcp/1.1.0 chart-service"
+_UA = "tradingmcp/1.2.0 chart-service"
 _YF_BASE = "https://query1.finance.yahoo.com/v8/finance/chart"
 _TIMEOUT = 15
 _MAX_CHART_BARS = 600
 
 VALID_PERIODS = ("1d", "5d", "1mo", "3mo", "6mo", "1y", "2y", "5y")
-VALID_INTERVALS = ("5m", "15m", "30m", "1h", "1d", "1wk")
+VALID_INTERVALS = ("5m", "15m", "30m", "1h", "4h", "1d", "1wk")
+VALID_SOURCES = ("auto", "spot", "yahoo")
 VALID_INDICATORS = (
     "ema20",
     "ema50",
@@ -68,18 +87,21 @@ def _precision_for(ref_price: float) -> int:
     return 2
 
 
-def _round_price(value: Optional[float], precision: int) -> Optional[float]:
-    if value is None:
-        return None
-    return round(float(value), precision)
+def _clamp_period_for_interval(period: str, interval: str, using_hl: bool = False) -> tuple[str, Optional[str]]:
+    """Adjust period when upstream history caps high-frequency bars."""
+    if using_hl:
+        if interval == "5m" and period in {"3mo", "6mo", "1y", "2y", "5y"}:
+            return "1mo", "5m Hyperliquid candles capped to 1mo for fast chart loading."
+        if interval in {"15m", "30m"} and period in {"6mo", "1y", "2y", "5y"}:
+            return "1mo", f"{interval} candles capped to 1mo."
+        if period == "5y":
+            return "2y", "Spot candles support up to 2y."
+        return period, None
 
-
-def _clamp_period_for_interval(period: str, interval: str) -> tuple[str, Optional[str]]:
-    """Adjust period when Yahoo Finance caps history for high-frequency bars."""
     if interval in {"5m", "15m", "30m"} and period in {"3mo", "6mo", "1y", "2y", "5y"}:
         return "1mo", f"Yahoo Finance limits {interval} history; adjusted period from {period} to 1mo."
-    if interval == "1h" and period == "5y":
-        return "2y", "Yahoo Finance limits 1h history; adjusted period from 5y to 2y."
+    if interval in {"1h", "4h"} and period == "5y":
+        return "2y", f"Yahoo Finance limits {interval} history; adjusted period from 5y to 2y."
     if interval == "1wk" and period in {"1d", "5d"}:
         return "3mo", f"Weekly candles require more history; expanded period from {period} to 3mo."
     return period, None
@@ -114,9 +136,32 @@ def _resolve_symbol(symbol: str, exchange: Optional[str]) -> tuple[str, str, Opt
     return normalize_yahoo_symbol(raw), raw, None
 
 
+def _resample_1h_to_4h(candles: list[dict[str, Any]], precision: int) -> list[dict[str, Any]]:
+    buckets: dict[int, dict[str, Any]] = {}
+    for bar in candles:
+        bucket_ts = (int(bar["time"]) // 14400) * 14400
+        existing = buckets.get(bucket_ts)
+        if existing is None:
+            buckets[bucket_ts] = {
+                "time": bucket_ts,
+                "open": bar["open"],
+                "high": bar["high"],
+                "low": bar["low"],
+                "close": bar["close"],
+                "volume": bar["volume"],
+            }
+        else:
+            existing["high"] = round(max(existing["high"], bar["high"]), precision)
+            existing["low"] = round(min(existing["low"], bar["low"]), precision)
+            existing["close"] = bar["close"]
+            existing["volume"] = round(existing["volume"] + bar["volume"], 4)
+    return [buckets[t] for t in sorted(buckets)]
+
+
 def fetch_ohlcv_chart(symbol: str, period: str = "6mo", interval: str = "1d") -> dict[str, Any]:
     """Fetch OHLCV candles and instrument metadata from Yahoo Finance chart API."""
-    url = f"{_YF_BASE}/{symbol}?interval={interval}&range={period}&includeAdjustedClose=true"
+    yf_interval = "1h" if interval == "4h" else interval
+    url = f"{_YF_BASE}/{symbol}?interval={yf_interval}&range={period}&includeAdjustedClose=true"
     req = urllib.request.Request(url, headers={"User-Agent": _UA})
 
     data = None
@@ -159,7 +204,7 @@ def fetch_ohlcv_chart(symbol: str, period: str = "6mo", interval: str = "1d") ->
     volumes = q.get("volume") or []
 
     adj = None
-    if interval in {"1d", "1wk"}:
+    if yf_interval in {"1d", "1wk"}:
         try:
             adj = result["indicators"]["adjclose"][0]["adjclose"]
         except (KeyError, IndexError, TypeError):
@@ -191,6 +236,8 @@ def fetch_ohlcv_chart(symbol: str, period: str = "6mo", interval: str = "1d") ->
         }
 
     candles = [raw_bars[t] for t in sorted(raw_bars)]
+    if interval == "4h" and candles:
+        candles = _resample_1h_to_4h(candles, precision)
     if not candles:
         raise RuntimeError(f"No valid OHLC bars for {symbol}")
 
@@ -282,46 +329,61 @@ def _parse_trade_ts(date_str: str, date_to_ts: dict[str, int]) -> Optional[int]:
         return None
 
 
-def _build_backtest_overlay(
-    yahoo_symbol: str,
+def _build_backtest_overlay_from_candles(
     strategy: str,
-    period: str,
     interval: str,
-    candles: list[dict[str, Any]],
+    all_candles: list[dict[str, Any]],
+    visible_candles: list[dict[str, Any]],
 ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Run strategy backtest directly on the rendered candles so Spot/Futures prices match 1:1."""
     strat = strategy.strip().lower()
     if strat not in _STRATEGY_LABELS:
         return None, f"Unknown strategy {strategy!r}; skipped backtest overlay."
-    if interval not in {"1d", "1h"}:
-        return None, f"Backtest overlays support 1d and 1h intervals (current: {interval}); skipped."
+    if interval not in {"15m", "30m", "1h", "4h", "1d"}:
+        return None, f"Backtest overlays support 15m to 1d intervals (current: {interval}); skipped."
 
-    bt_period = period if period in {"1mo", "3mo", "6mo", "1y", "2y"} else ("1y" if period == "5y" else "3mo")
-    if bt_period != period:
-        note = f"Strategy backtest ran on {bt_period} ({interval}) to fit backtest window."
-    else:
-        note = None
+    min_bars = 30 if interval == "1d" else 60
+    if len(all_candles) < min_bars:
+        return None, f"Backtest skipped: need >= {min_bars} bars (got {len(all_candles)})."
+    if strat in _SMA200_STRATEGIES and len(all_candles) < _SMA200_MIN_BARS:
+        return None, f"Strategy {strat!r} needs >= {_SMA200_MIN_BARS} bars for SMA200 warmup (got {len(all_candles)})."
 
-    bt = run_backtest(
-        yahoo_symbol,
-        strat,
-        period=bt_period,
-        interval=interval,
-        include_trade_log=True,
-        include_equity_curve=True,
+    date_fmt = "%Y-%m-%d" if interval == "1d" else "%Y-%m-%d %H:%M"
+    bt_candles = [
+        {
+            "date": datetime.fromtimestamp(c["time"], tz=timezone.utc).strftime(date_fmt),
+            "open": c["open"],
+            "high": c["high"],
+            "low": c["low"],
+            "close": c["close"],
+            "volume": c["volume"],
+        }
+        for c in all_candles
+    ]
+    date_to_ts = {bt_bar["date"]: c["time"] for bt_bar, c in zip(bt_candles, all_candles)}
+
+    initial_capital = 10_000.0
+    commission_pct = 0.1
+    slippage_pct = 0.05
+    raw_trades = _STRATEGY_MAP[strat](bt_candles)
+    trades = _apply_costs(raw_trades, commission_pct, slippage_pct)
+    ann_map = {"1d": 252, "4h": 252 * 6, "1h": 252 * 24, "30m": 252 * 48, "15m": 252 * 96}
+    metrics = _calc_metrics(
+        trades,
+        initial_capital,
+        interval="1d" if interval == "1d" else "1h",
+        candles=bt_candles,
+        periods_per_year=ann_map.get(interval, 252),
     )
-    if "error" in bt:
-        return None, f"Backtest skipped: {bt['error']}"
+    bnh = _buy_and_hold_return(bt_candles, commission_pct, slippage_pct)
+    trade_log = _build_trade_log(trades, initial_capital)
+    raw_eq = _build_equity_curve(trades, initial_capital)
 
-    date_fmt = "%Y-%m-%d %H:%M" if interval == "1h" else "%Y-%m-%d"
-    date_to_ts = {
-        datetime.fromtimestamp(c["time"], tz=timezone.utc).strftime(date_fmt): c["time"]
-        for c in candles
-    }
-    first_ts = candles[0]["time"]
-    last_ts = candles[-1]["time"]
+    first_ts = visible_candles[0]["time"]
+    last_ts = visible_candles[-1]["time"]
 
     markers: list[dict[str, Any]] = []
-    for trade in bt.get("trade_log") or []:
+    for trade in trade_log:
         entry_ts = _parse_trade_ts(trade["entry_date"], date_to_ts)
         exit_ts = _parse_trade_ts(trade["exit_date"], date_to_ts)
         if entry_ts is not None and first_ts <= entry_ts <= last_ts:
@@ -350,9 +412,8 @@ def _build_backtest_overlay(
 
     markers.sort(key=lambda m: (m["time"], 0 if m["side"] == "BUY" else 1))
 
-    # Build bar-aligned mark-to-market-like equity curve across visible candles
     trade_exits: list[tuple[int, float]] = []
-    for item in bt.get("equity_curve") or []:
+    for item in raw_eq:
         if item.get("date") == "start":
             continue
         ts = _parse_trade_ts(str(item.get("date")), date_to_ts)
@@ -361,9 +422,9 @@ def _build_backtest_overlay(
     trade_exits.sort(key=lambda x: x[0])
 
     equity_series: list[dict[str, Any]] = []
-    running = float(bt.get("initial_capital") or 10000.0)
+    running = initial_capital
     exit_idx = 0
-    for bar in candles:
+    for bar in visible_candles:
         while exit_idx < len(trade_exits) and trade_exits[exit_idx][0] <= bar["time"]:
             running = trade_exits[exit_idx][1]
             exit_idx += 1
@@ -371,23 +432,23 @@ def _build_backtest_overlay(
 
     summary = {
         "strategy": strat,
-        "strategy_label": bt.get("strategy_label", _STRATEGY_LABELS[strat]),
-        "period": bt.get("period", bt_period),
+        "strategy_label": _STRATEGY_LABELS[strat],
+        "period": f"{len(all_candles)} bars",
         "interval": interval,
-        "total_trades": bt.get("total_trades", 0),
-        "win_rate_pct": bt.get("win_rate_pct", 0.0),
-        "total_return_pct": bt.get("total_return_pct", 0.0),
-        "buy_and_hold_return_pct": bt.get("buy_and_hold_return_pct", 0.0),
-        "sharpe_ratio": bt.get("sharpe_ratio", 0.0),
-        "max_drawdown_pct": bt.get("max_drawdown_pct", 0.0),
-        "profit_factor": bt.get("profit_factor", 0.0),
+        "total_trades": metrics.get("total_trades", 0),
+        "win_rate_pct": metrics.get("win_rate_pct", 0.0),
+        "total_return_pct": metrics.get("total_return_pct", 0.0),
+        "buy_and_hold_return_pct": bnh,
+        "sharpe_ratio": metrics.get("sharpe_ratio", 0.0),
+        "max_drawdown_pct": metrics.get("max_drawdown_pct", 0.0),
+        "profit_factor": metrics.get("profit_factor", 0.0),
     }
 
     return {
         "summary": summary,
         "markers": markers,
         "equity_curve": equity_series,
-    }, note
+    }, None
 
 
 def get_chart_data(
@@ -397,6 +458,7 @@ def get_chart_data(
     indicators: Union[str, list[str], tuple[str, ...], None] = "ema20,ema50,volume,rsi",
     strategy: Optional[str] = None,
     exchange: Optional[str] = None,
+    source: str = "auto",
 ) -> dict[str, Any]:
     """Build complete candlestick, indicator, smart-money, and backtest payload."""
     requested_period = (period or "6mo").strip().lower()
@@ -415,32 +477,131 @@ def get_chart_data(
             valid_intervals=list(VALID_INTERVALS),
         )
 
-    eff_period, clamp_note = _clamp_period_for_interval(requested_period, eff_interval)
-    active_indicators = parse_indicators(indicators)
-
-    yahoo_symbol, display_symbol, metal_note = _resolve_symbol(symbol, exchange)
-    notes: list[str] = []
-    if metal_note:
-        notes.append(metal_note)
-    if clamp_note:
-        notes.append(clamp_note)
-
-    try:
-        fetched = fetch_ohlcv_chart(yahoo_symbol, eff_period, eff_interval)
-    except Exception as exc:
+    eff_source = (source or "auto").strip().lower()
+    if eff_source not in VALID_SOURCES:
         return make_error(
-            ErrorCode.UPSTREAM_ERROR,
-            str(exc),
-            yahoo_symbol=yahoo_symbol,
-            retryable=True,
+            ErrorCode.INVALID_PARAMETER,
+            f"Invalid source {source!r}.",
+            valid_sources=list(VALID_SOURCES),
         )
 
-    all_candles = fetched["candles"]
-    precision = fetched["precision"]
-    meta = fetched["meta"]
+    active_indicators = parse_indicators(indicators)
+    raw_upper = (symbol or "BTC-USD").strip().upper() or "BTC-USD"
+    metal_spec = resolve_spot_metal_spec(raw_upper) if not exchange else None
+    crypto_coin = resolve_crypto_hl_coin(raw_upper) if not exchange else None
+    fx_sq = resolve_swissquote_fx_pair(raw_upper) if not exchange else None
 
-    # Compute indicators on the full fetched history first so EMA/SMA warmups are accurate,
-    # then slice all aligned series to the latest _MAX_CHART_BARS candles.
+    yahoo_symbol, display_symbol, metal_note = _resolve_symbol(raw_upper, exchange)
+    notes: list[str] = []
+
+    # Decide primary feed routing
+    prefer_hl_metal = metal_spec is not None and eff_source in {"auto", "spot"} and requested_period != "5y"
+    prefer_hl_crypto = (
+        crypto_coin is not None
+        and eff_source in {"auto", "spot"}
+        and (eff_source == "spot" or eff_interval in {"5m", "15m", "30m", "1h", "4h"})
+        and requested_period in {"1d", "5d", "1mo", "3mo", "6mo"}
+    )
+
+    all_candles: list[dict[str, Any]] = []
+    precision = 2
+    meta: dict[str, Any] = {}
+    data_source = "Yahoo Finance"
+    out_symbol = yahoo_symbol
+    out_exchange: Optional[str] = None
+    live_spot_quote: Optional[dict[str, Any]] = None
+
+    # Resolve live Spot reference quote for Metals or FX when source allows Spot
+    if eff_source in {"auto", "spot"}:
+        if metal_spec is not None:
+            live_spot_quote = read_optional_mt5_spot(metal_spec.pair_key)
+            if live_spot_quote is None and metal_spec.swissquote_pair:
+                live_spot_quote = fetch_swissquote_spot(metal_spec.swissquote_pair, metal_spec.precision)
+        elif fx_sq is not None:
+            sq_pair, sq_prec = fx_sq
+            mt5_key = raw_upper.replace("=X", "").replace("/", "")
+            live_spot_quote = read_optional_mt5_spot(mt5_key) or fetch_swissquote_spot(sq_pair, sq_prec)
+
+    # 1. Try Hyperliquid Spot/Perp candles for Metals or intraday Crypto
+    hl_target = metal_spec.hl_coin if prefer_hl_metal else (crypto_coin if prefer_hl_crypto else None)
+    if hl_target:
+        eff_period, clamp_note = _clamp_period_for_interval(requested_period, eff_interval, using_hl=True)
+        hl_res = fetch_hyperliquid_candles(
+            hl_target,
+            interval=eff_interval,
+            period=eff_period,
+            precision=metal_spec.precision if metal_spec else None,
+        )
+        if hl_res and len(hl_res["candles"]) >= 10:
+            if clamp_note:
+                notes.append(clamp_note)
+            all_candles = hl_res["candles"]
+            precision = hl_res["precision"]
+            out_symbol = display_symbol if metal_spec else yahoo_symbol
+            out_exchange = "SPOT" if metal_spec else "HYPERLIQUID"
+            data_source = hl_res["source"]
+
+            if metal_spec and live_spot_quote:
+                all_candles, offset = align_candles_to_spot(all_candles, live_spot_quote["mid"], precision)
+                data_source = f"Spot ({metal_spec.hl_coin} + {live_spot_quote['source']})"
+                if abs(offset) > 0:
+                    notes.append(
+                        f"Spot-aligned to {live_spot_quote['source']} ({live_spot_quote['bid']}/{live_spot_quote['ask']})."
+                    )
+            elif metal_spec:
+                data_source = f"Spot ({metal_spec.hl_coin})"
+
+    # 2. Yahoo Finance fallback (or explicit Yahoo / Equities / Indices / EGX / BIST / 5y Metals)
+    if not all_candles:
+        eff_period, clamp_note = _clamp_period_for_interval(requested_period, eff_interval, using_hl=False)
+        if clamp_note:
+            notes.append(clamp_note)
+        try:
+            fetched = fetch_ohlcv_chart(yahoo_symbol, eff_period, eff_interval)
+        except Exception as exc:
+            return make_error(
+                ErrorCode.UPSTREAM_ERROR,
+                str(exc),
+                yahoo_symbol=yahoo_symbol,
+                retryable=True,
+            )
+        all_candles = fetched["candles"]
+        precision = fetched["precision"]
+        meta = fetched["meta"]
+        out_exchange = meta.get("fullExchangeName") or meta.get("exchangeName") or (exchange or "").upper() or None
+
+        # Repair continuous-futures rollover steps (`GC=F`, `SI=F`, etc.)
+        if yahoo_symbol.endswith("=F"):
+            all_candles, roll_count = back_adjust_futures_rollover(all_candles, precision)
+            if roll_count > 0:
+                notes.append(f"Back-adjusted {roll_count} futures contract rollover step(s).")
+
+        # If this was a Spot Metal alias on Auto/Spot and we have a Spot reference, align to true Spot!
+        if metal_spec is not None and eff_source in {"auto", "spot"}:
+            if live_spot_quote is None:
+                hl_probe = fetch_hyperliquid_candles(metal_spec.hl_coin, interval="5m", period="1d", precision=metal_spec.precision)
+                if hl_probe and hl_probe["candles"]:
+                    live_spot_quote = {"mid": hl_probe["candles"][-1]["close"], "source": f"Hyperliquid ({metal_spec.hl_coin})"}
+            if live_spot_quote:
+                all_candles, offset = align_candles_to_spot(all_candles, live_spot_quote["mid"], precision)
+                out_symbol = display_symbol
+                out_exchange = "SPOT"
+                data_source = f"Spot-aligned ({yahoo_symbol} -> {live_spot_quote['source']})"
+                notes.append(
+                    f"Aligned {yahoo_symbol} futures by {offset:+.{precision}f} USD to match {live_spot_quote['source']}."
+                )
+            elif metal_note:
+                notes.append(metal_note)
+        elif fx_sq is not None and eff_source in {"auto", "spot"} and live_spot_quote:
+            all_candles, offset = align_candles_to_spot(all_candles, live_spot_quote["mid"], precision, min_rel_gap=0.0002)
+            if abs(offset) > 0:
+                data_source = f"Spot-aligned ({yahoo_symbol} -> {live_spot_quote['source']})"
+        elif metal_note:
+            notes.append(metal_note)
+    else:
+        # eff_period was already set in HL branch
+        pass
+
     closes = [c["close"] for c in all_candles]
     highs = [c["high"] for c in all_candles]
     lows = [c["low"] for c in all_candles]
@@ -510,32 +671,55 @@ def get_chart_data(
     backtest_payload = None
     active_strategy = strategy.strip().lower() if strategy and strategy.strip() else None
     if active_strategy:
-        backtest_payload, bt_note = _build_backtest_overlay(
-            yahoo_symbol,
+        backtest_payload, bt_note = _build_backtest_overlay_from_candles(
             active_strategy,
-            eff_period,
             eff_interval,
+            all_candles,
             visible_candles,
         )
         if bt_note:
             notes.append(bt_note)
 
     last_bar = visible_candles[-1]
-    prev_bar = visible_candles[-2] if len(visible_candles) >= 2 else None
     last_close = last_bar["close"]
-    ref_prev = prev_bar["close"] if prev_bar else (meta.get("chartPreviousClose") or last_close)
+    if eff_interval in {"1d", "1wk"}:
+        prev_bar = visible_candles[-2] if len(visible_candles) >= 2 else None
+        ref_prev = prev_bar["close"] if prev_bar else (meta.get("chartPreviousClose") or last_close)
+    else:
+        target_ts = last_bar["time"] - 86400
+        earlier = [b for b in all_candles if b["time"] <= target_ts]
+        ref_prev = earlier[-1]["close"] if earlier else visible_candles[0]["open"]
+
     change = round(last_close - float(ref_prev), precision)
     change_pct = round((change / float(ref_prev)) * 100, 2) if ref_prev else 0.0
 
     period_high = max(c["high"] for c in visible_candles)
     period_low = min(c["low"] for c in visible_candles)
 
+    meta_out: dict[str, Any] = {
+        "price": last_close,
+        "previous_close": round(float(ref_prev), precision),
+        "change": change,
+        "change_pct": change_pct,
+        "high_period": period_high,
+        "low_period": period_low,
+        "volume_last": last_bar["volume"],
+        "market_state": meta.get("marketState") or ("LIVE" if out_exchange in {"SPOT", "HYPERLIQUID"} else "UNKNOWN"),
+        "bar_count": len(visible_candles),
+        "as_of_utc": datetime.fromtimestamp(last_bar["time"], tz=timezone.utc).isoformat(),
+    }
+    if live_spot_quote and "bid" in live_spot_quote and "ask" in live_spot_quote:
+        meta_out["bid"] = round(float(live_spot_quote["bid"]), precision)
+        meta_out["ask"] = round(float(live_spot_quote["ask"]), precision)
+
     return {
         "ok": True,
-        "symbol": yahoo_symbol,
+        "symbol": out_symbol,
         "display_symbol": display_symbol,
-        "exchange": meta.get("fullExchangeName") or meta.get("exchangeName") or (exchange or "").upper() or None,
+        "exchange": out_exchange,
         "currency": meta.get("currency") or "USD",
+        "data_source": data_source,
+        "source_mode": eff_source,
         "interval": eff_interval,
         "period": eff_period,
         "requested_period": requested_period,
@@ -543,18 +727,7 @@ def get_chart_data(
         "active_indicators": active_indicators,
         "active_strategy": active_strategy if backtest_payload else None,
         "notes": notes,
-        "meta": {
-            "price": last_close,
-            "previous_close": round(float(ref_prev), precision),
-            "change": change,
-            "change_pct": change_pct,
-            "high_period": period_high,
-            "low_period": period_low,
-            "volume_last": last_bar["volume"],
-            "market_state": meta.get("marketState") or "UNKNOWN",
-            "bar_count": len(visible_candles),
-            "as_of_utc": datetime.fromtimestamp(last_bar["time"], tz=timezone.utc).isoformat(),
-        },
+        "meta": meta_out,
         "candles": visible_candles,
         "overlays": overlays,
         "oscillators": oscillators,
@@ -574,10 +747,12 @@ def format_chart_summary(payload: dict[str, Any]) -> str:
     ysym = payload["symbol"]
     label = sym if sym == ysym else f"{sym} ({ysym})"
     sign = "+" if meta["change"] >= 0 else ""
+    src = payload.get("data_source") or "Yahoo Finance"
+    bid_ask = f" (Bid {meta['bid']} / Ask {meta['ask']})" if "bid" in meta and "ask" in meta else ""
     lines = [
         (
-            f"{label} | {payload['interval']} / {payload['period']} | "
-            f"Close {meta['price']} {payload['currency']} ({sign}{meta['change_pct']}%) | "
+            f"{label} | {payload['interval']} / {payload['period']} | {src} | "
+            f"Close {meta['price']} {payload['currency']}{bid_ask} ({sign}{meta['change_pct']}%) | "
             f"{meta['bar_count']} bars"
         ),
         f"Range: Low {meta['low_period']} to High {meta['high_period']} | Market: {meta['market_state']}",
@@ -608,6 +783,41 @@ async def get_watchlist_quotes(symbols: Optional[list[str]] = None) -> dict[str,
     targets = [s.strip().upper() for s in (symbols or DEFAULT_WATCHLIST) if s and s.strip()]
 
     async def _one(raw_sym: str) -> dict[str, Any]:
+        metal = resolve_spot_metal_spec(raw_sym)
+        if metal is not None:
+            sq = await asyncio.to_thread(fetch_swissquote_spot, metal.swissquote_pair, metal.precision) if metal.swissquote_pair else None
+            hl_daily = await asyncio.to_thread(fetch_hyperliquid_candles, metal.hl_coin, "1d", "5d", metal.precision)
+            price = sq["mid"] if sq else (hl_daily["candles"][-1]["close"] if hl_daily and hl_daily["candles"] else None)
+            chg_pct = None
+            if hl_daily and len(hl_daily["candles"]) >= 2 and price is not None:
+                prev_c = hl_daily["candles"][-2]["close"]
+                if prev_c:
+                    chg_pct = round((price - prev_c) / prev_c * 100.0, 2)
+            if price is not None:
+                return {
+                    "display_symbol": raw_sym,
+                    "symbol": raw_sym,
+                    "price": price,
+                    "change_pct": chg_pct if chg_pct is not None else 0.0,
+                    "currency": "USD",
+                }
+
+        fx_sq = resolve_swissquote_fx_pair(raw_sym)
+        if fx_sq is not None:
+            sq_pair, sq_prec = fx_sq
+            sq = await asyncio.to_thread(fetch_swissquote_spot, sq_pair, sq_prec)
+            yf = await get_price_async(normalize_yahoo_symbol(raw_sym))
+            if sq is not None:
+                prev_c = yf.get("previous_close")
+                chg_pct = round((sq["mid"] - float(prev_c)) / float(prev_c) * 100.0, 2) if prev_c else yf.get("change_pct", 0.0)
+                return {
+                    "display_symbol": raw_sym,
+                    "symbol": raw_sym,
+                    "price": sq["mid"],
+                    "change_pct": chg_pct,
+                    "currency": yf.get("currency", "USD"),
+                }
+
         ysym = normalize_yahoo_symbol(raw_sym)
         quote = await get_price_async(ysym)
         if "error" in quote:

@@ -3,15 +3,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-import pytest
-
 from tradingmcp.core.services import chart_service
 
 
-def _synthetic_candles(n: int = 240, step_sec: int = 86400) -> list[dict]:
+def _synthetic_candles(n: int = 240, step_sec: int = 86400, base: float = 100.0) -> list[dict]:
     start = int(datetime(2025, 1, 1, tzinfo=timezone.utc).timestamp())
     bars = []
-    price = 100.0
+    price = base
     for i in range(n):
         wave = ((i % 20) - 10) * 0.45
         open_p = round(price, 2)
@@ -32,18 +30,10 @@ def _synthetic_candles(n: int = 240, step_sec: int = 86400) -> list[dict]:
 
 def test_get_chart_data_all_overlays_and_backtest(monkeypatch):
     bars = _synthetic_candles(240, 86400)
-    bt_candles = [
-        {
-            "date": datetime.fromtimestamp(b["time"], tz=timezone.utc).strftime("%Y-%m-%d"),
-            "open": b["open"],
-            "high": b["high"],
-            "low": b["low"],
-            "close": b["close"],
-            "volume": b["volume"],
-        }
-        for b in bars
-    ]
 
+    monkeypatch.setattr(chart_service, "fetch_hyperliquid_candles", lambda *_a, **_kw: None)
+    monkeypatch.setattr(chart_service, "fetch_swissquote_spot", lambda *_a, **_kw: None)
+    monkeypatch.setattr(chart_service, "read_optional_mt5_spot", lambda *_a, **_kw: None)
     monkeypatch.setattr(
         chart_service,
         "fetch_ohlcv_chart",
@@ -52,10 +42,6 @@ def test_get_chart_data_all_overlays_and_backtest(monkeypatch):
             "candles": bars,
             "precision": 2,
         },
-    )
-    monkeypatch.setattr(
-        "tradingmcp.core.services.backtest_service._fetch_ohlcv",
-        lambda symbol, period, interval="1d": bt_candles,
     )
 
     out = chart_service.get_chart_data(
@@ -86,30 +72,69 @@ def test_get_chart_data_all_overlays_and_backtest(monkeypatch):
     assert "Backtest (supertrend)" in summary
 
 
-def test_spot_metal_maps_to_futures_and_adds_note(monkeypatch):
-    bars = _synthetic_candles(80, 86400)
-    seen = {}
+def test_spot_metal_uses_hyperliquid_and_swissquote_spot(monkeypatch):
+    hl_bars = _synthetic_candles(120, 300, base=3775.0)
+    monkeypatch.setattr(chart_service, "read_optional_mt5_spot", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        chart_service,
+        "fetch_swissquote_spot",
+        lambda *_a, **_kw: {"bid": 3774.6, "ask": 3775.2, "mid": 3774.9, "source": "Swissquote Spot"},
+    )
+    monkeypatch.setattr(
+        chart_service,
+        "fetch_hyperliquid_candles",
+        lambda *_a, **_kw: {"candles": hl_bars, "precision": 2, "source": "Hyperliquid (xyz:GOLD)"},
+    )
 
-    def fake_fetch(symbol, period="6mo", interval="1d"):
-        seen["symbol"] = symbol
-        return {
-            "meta": {"regularMarketPrice": bars[-1]["close"], "currency": "USD", "exchangeName": "CMX"},
-            "candles": bars,
-            "precision": 2,
-        }
-
-    monkeypatch.setattr(chart_service, "fetch_ohlcv_chart", fake_fetch)
-    out = chart_service.get_chart_data(symbol="XAUUSD", period="3mo", interval="1d")
+    out = chart_service.get_chart_data(symbol="XAUUSD", period="5d", interval="5m")
     assert out["ok"] is True
-    assert seen["symbol"] == "GC=F"
-    assert out["display_symbol"] == "XAUUSD"
-    assert out["symbol"] == "GC=F"
-    assert any("futures GC=F" in n for n in out["notes"])
+    assert out["symbol"] == "XAUUSD"
+    assert out["exchange"] == "SPOT"
+    assert "Swissquote Spot" in out["data_source"]
+    assert out["meta"]["bid"] == 3774.6
+    assert out["meta"]["ask"] == 3775.2
+    assert out["candles"][-1]["close"] == 3774.9
 
 
-def test_interval_period_clamping_and_exchange_suffix(monkeypatch):
+def test_spot_metal_yahoo_fallback_aligns_futures_and_explicit_yahoo_keeps_futures(monkeypatch):
+    futures_bars = _synthetic_candles(80, 86400, base=3800.0)
+
+    monkeypatch.setattr(chart_service, "read_optional_mt5_spot", lambda *_a, **_kw: None)
+    monkeypatch.setattr(chart_service, "fetch_hyperliquid_candles", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        chart_service,
+        "fetch_swissquote_spot",
+        lambda *_a, **_kw: {"bid": 3776.5, "ask": 3777.1, "mid": 3776.8, "source": "Swissquote Spot"},
+    )
+    monkeypatch.setattr(
+        chart_service,
+        "fetch_ohlcv_chart",
+        lambda symbol, period="6mo", interval="1d": {
+            "meta": {"regularMarketPrice": futures_bars[-1]["close"], "currency": "USD", "exchangeName": "CMX"},
+            "candles": futures_bars,
+            "precision": 2,
+        },
+    )
+
+    aligned = chart_service.get_chart_data(symbol="XAUUSD", period="3mo", interval="1d", source="auto")
+    assert aligned["ok"] is True
+    assert aligned["symbol"] == "XAUUSD"
+    assert aligned["candles"][-1]["close"] == 3776.8
+    assert any("Aligned GC=F futures" in n for n in aligned["notes"])
+
+    raw_yf = chart_service.get_chart_data(symbol="XAUUSD", period="3mo", interval="1d", source="yahoo")
+    assert raw_yf["ok"] is True
+    assert raw_yf["symbol"] == "GC=F"
+    assert any("futures GC=F" in n for n in raw_yf["notes"])
+
+
+def test_interval_period_clamping_4h_and_exchange_suffix(monkeypatch):
     bars = _synthetic_candles(60, 900)
     seen = {}
+
+    monkeypatch.setattr(chart_service, "fetch_hyperliquid_candles", lambda *_a, **_kw: None)
+    monkeypatch.setattr(chart_service, "fetch_swissquote_spot", lambda *_a, **_kw: None)
+    monkeypatch.setattr(chart_service, "read_optional_mt5_spot", lambda *_a, **_kw: None)
 
     def fake_fetch(symbol, period="6mo", interval="1d"):
         seen["symbol"] = symbol
@@ -132,16 +157,21 @@ def test_interval_period_clamping_and_exchange_suffix(monkeypatch):
     assert out["ok"] is True
     assert seen == {"symbol": "COMI.CA", "period": "1mo", "interval": "15m"}
     assert any("adjusted period from 1y to 1mo" in n for n in out["notes"])
-    assert any("Backtest overlays support 1d and 1h" in n for n in out["notes"])
-    assert out["backtest"] is None
+    assert out["backtest"] is not None
+
+    out_5m = chart_service.get_chart_data(symbol="AAPL", period="5d", interval="5m", strategy="rsi")
+    assert out_5m["backtest"] is None
+    assert any("Backtest overlays support 15m to 1d" in n for n in out_5m["notes"])
 
 
 def test_invalid_parameters_and_upstream_errors(monkeypatch):
-    bad_period = chart_service.get_chart_data(symbol="AAPL", period="99y")
-    assert "error" in bad_period
+    assert "error" in chart_service.get_chart_data(symbol="AAPL", period="99y")
+    assert "error" in chart_service.get_chart_data(symbol="AAPL", interval="2m")
+    assert "error" in chart_service.get_chart_data(symbol="AAPL", source="bogus")
 
-    bad_interval = chart_service.get_chart_data(symbol="AAPL", interval="2m")
-    assert "error" in bad_interval
+    monkeypatch.setattr(chart_service, "fetch_hyperliquid_candles", lambda *_a, **_kw: None)
+    monkeypatch.setattr(chart_service, "fetch_swissquote_spot", lambda *_a, **_kw: None)
+    monkeypatch.setattr(chart_service, "read_optional_mt5_spot", lambda *_a, **_kw: None)
 
     def boom(*_args, **_kwargs):
         raise RuntimeError("Yahoo 404")

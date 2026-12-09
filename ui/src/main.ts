@@ -101,6 +101,8 @@ interface ChartPayload {
   display_symbol: string;
   exchange: string | null;
   currency: string;
+  data_source?: string;
+  source_mode?: string;
   interval: string;
   period: string;
   requested_period: string;
@@ -119,6 +121,8 @@ interface ChartPayload {
     market_state: string;
     bar_count: number;
     as_of_utc: string;
+    bid?: number;
+    ask?: number;
   };
   candles: CandleBar[];
   overlays: {
@@ -162,7 +166,7 @@ interface WatchQuote {
 
 type SubPaneMode = 'rsi' | 'macd' | 'smart_money' | 'equity';
 
-const INTERVALS = ['5m', '15m', '1h', '1d', '1wk'] as const;
+const INTERVALS = ['5m', '15m', '1h', '4h', '1d', '1wk'] as const;
 const PERIODS = ['5d', '1mo', '3mo', '6mo', '1y', '2y'] as const;
 const OVERLAY_DEFS = [
   { id: 'ema20', label: 'EMA 20' },
@@ -184,6 +188,7 @@ const state = {
   symbol: 'BTC-USD',
   interval: '1d',
   period: '6mo',
+  source: 'auto',
   overlays: new Set<string>(['ema20', 'ema50', 'volume']),
   pane: 'rsi' as SubPaneMode,
   strategy: '',
@@ -210,6 +215,7 @@ const els = {
   overlayPills: document.getElementById('overlay-pills') as HTMLElement,
   panePills: document.getElementById('pane-pills') as HTMLElement,
   strategySelect: document.getElementById('strategy-select') as HTMLSelectElement,
+  sourceSelect: document.getElementById('source-select') as HTMLSelectElement,
   noticeBar: document.getElementById('notice-bar') as HTMLElement,
   btStrip: document.getElementById('bt-strip') as HTMLElement,
   mainLegend: document.getElementById('main-legend') as HTMLElement,
@@ -420,6 +426,11 @@ function updateMainLegend(bar?: CandleBar) {
     `<span class="legend-item">C <strong>${bar.close.toFixed(p)}</strong></span>`,
     `<span class="legend-item">Vol <strong>${formatCompactVolume(bar.volume)}</strong></span>`,
   ];
+  if (state.payload.meta.bid !== undefined && state.payload.meta.ask !== undefined) {
+    parts.push(
+      `<span class="legend-item">Bid/Ask <strong>${state.payload.meta.bid.toFixed(p)} / ${state.payload.meta.ask.toFixed(p)}</strong></span>`,
+    );
+  }
   els.mainLegend.innerHTML = parts.join('');
 }
 
@@ -563,6 +574,7 @@ function renderPayload(payload: ChartPayload) {
   state.symbol = payload.display_symbol || payload.symbol;
   state.interval = payload.interval;
   state.period = payload.period;
+  state.source = payload.source_mode || state.source;
   state.strategy = payload.active_strategy || '';
 
   const syncedOverlays = new Set<string>(['volume']);
@@ -582,7 +594,7 @@ function renderPayload(payload: ChartPayload) {
     payload.display_symbol === payload.symbol
       ? payload.symbol
       : `${payload.display_symbol} (${payload.symbol})`;
-  els.quoteMetaBadge.textContent = [payload.exchange, payload.interval, payload.period]
+  els.quoteMetaBadge.textContent = [payload.data_source || payload.exchange, payload.interval, payload.period]
     .filter(Boolean)
     .join(' · ');
   els.quotePrice.textContent = `${formatPrice(payload.meta.price, payload.precision)} ${payload.currency}`;
@@ -711,16 +723,20 @@ function activeIndicatorString(): string {
   return Array.from(set).join(',');
 }
 
-async function fetchChart(overrides?: Partial<{ symbol: string; interval: string; period: string; strategy: string }>) {
+async function fetchChart(
+  overrides?: Partial<{ symbol: string; interval: string; period: string; strategy: string; source: string }>,
+) {
   const nextSymbol = (overrides?.symbol ?? state.symbol).trim().toUpperCase() || 'BTC-USD';
   const nextInterval = overrides?.interval ?? state.interval;
   const nextPeriod = overrides?.period ?? state.period;
   const nextStrategy = overrides?.strategy !== undefined ? overrides.strategy : state.strategy;
+  const nextSource = overrides?.source ?? state.source;
 
   state.symbol = nextSymbol;
   state.interval = nextInterval;
   state.period = nextPeriod;
   state.strategy = nextStrategy;
+  state.source = nextSource;
 
   if (!state.connected) return;
 
@@ -734,6 +750,7 @@ async function fetchChart(overrides?: Partial<{ symbol: string; interval: string
         period: nextPeriod,
         indicators: activeIndicatorString(),
         strategy: nextStrategy || undefined,
+        source: nextSource,
       },
     });
     if (res.structuredContent) {
@@ -853,6 +870,7 @@ function renderControls() {
   }
 
   els.strategySelect.value = state.strategy;
+  els.sourceSelect.value = state.source;
 }
 
 function setLoading(loading: boolean, message = 'Loading market data...') {
@@ -883,6 +901,10 @@ els.strategySelect.addEventListener('change', () => {
     state.pane = 'equity';
   }
   void fetchChart({ strategy: next });
+});
+
+els.sourceSelect.addEventListener('change', () => {
+  void fetchChart({ source: els.sourceSelect.value });
 });
 
 els.fitBtn.addEventListener('click', () => {
@@ -924,9 +946,11 @@ app.ontoolinput = ({ arguments: args }) => {
   const sym = typeof args?.symbol === 'string' && args.symbol.trim() ? args.symbol.trim().toUpperCase() : state.symbol;
   const interval = typeof args?.interval === 'string' && args.interval ? args.interval : state.interval;
   const period = typeof args?.period === 'string' && args.period ? args.period : state.period;
+  const source = typeof args?.source === 'string' && args.source ? args.source : state.source;
   state.symbol = sym;
   state.interval = interval;
   state.period = period;
+  state.source = source;
   els.symbolInput.value = sym;
   setLoading(true, `Loading ${sym} (${interval} / ${period})...`);
 };
